@@ -671,9 +671,16 @@ function axisWidth(ticks) {
 /** The focused chart reader or Nimbus lane, to restore after a redraw. */
 function chartFocus(f) {
   const focused = document.activeElement;
-  return f.plot.contains(focused) &&
-    focused.matches(".overlay, .nimbus-lane .hit")
-    ? focused
+  if (!f.plot.contains(focused)) {
+    return null;
+  }
+  if (focused.matches(".overlay, .nimbus-lane .hit")) {
+    return focused;
+  }
+  // in the pinned Nimbus list, which the redraw closes: back to its tick
+  // (the lane keeps the tick's data-key)
+  return focused.closest(".nimbus-list")
+    ? f.plot.querySelector(".nimbus-lane .hit")
     : null;
 }
 
@@ -982,6 +989,7 @@ const nimbusItems = groups =>
 
 const TICK_MERGE_PX = 4; // closer ticks share one pointer target
 const NIMBUS_LIST_ID = "nimbus-list";
+let nimbusLists = 0; // one list per chart, each with its own title id
 
 /** Ticks (sorted by px) closer than TICK_MERGE_PX share one pointer target
  * listing all their items: positions are whole pixels, so two events
@@ -1026,9 +1034,13 @@ function nimbusList(f) {
   if (f.nimbusList) {
     return f.nimbusList;
   }
+  const id = `${NIMBUS_LIST_ID}-${++nimbusLists}-title`;
+  // focusable, so a click on its padding keeps the focus inside
   const box = el("div", {
     class: "nimbus-list",
     role: "dialog",
+    "aria-labelledby": id,
+    tabindex: -1,
     hidden: true,
   });
   f.plot.append(box);
@@ -1053,8 +1065,6 @@ function nimbusList(f) {
     state.close();
     state.owner = owner;
     state.onClose = onClose;
-    const id = `${NIMBUS_LIST_ID}-title`;
-    box.setAttribute("aria-labelledby", id);
     box.replaceChildren(
       el(
         "div",
@@ -1087,6 +1097,12 @@ function nimbusList(f) {
     if (e.key === "Escape") {
       e.preventDefault();
       state.close({ refocus: true });
+    }
+  });
+  // the keyboard's outside click: focus left the list and its lane
+  box.addEventListener("focusout", e => {
+    if (!box.contains(e.relatedTarget) && e.relatedTarget !== state.owner) {
+      state.close();
     }
   });
   f.nimbusList = state;
@@ -1269,7 +1285,12 @@ function drawNimbusLane(
     open(i);
   });
   hit.addEventListener("focus", () => select(current >= 0 ? current : initial));
-  hit.addEventListener("blur", () => select(-1));
+  hit.addEventListener("blur", e => {
+    if (!list.box.contains(e.relatedTarget)) {
+      list.close();
+    }
+    select(-1);
+  });
   hit.addEventListener("keydown", e => {
     const cur = current >= 0 ? current : initial;
     if (e.key === "Escape") {
