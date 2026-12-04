@@ -122,6 +122,15 @@ class RefreshTest(DBTestCase):
         with mock.patch.object(pings, 'query', fake):
             return pings.maybe_refresh(now)
 
+    def assert_refresh_backs_off(self, info, error):
+        self.assertEqual(info['error'], error)
+        self.assertNotIn('days', info)
+        self.assertFalse(db.session.get(models.Feed, pings.FEED).ok)
+        fake = FakeQuery()
+        self.assertIsNone(self.refresh(fake,
+                                       NOW + datetime.timedelta(minutes=5)))
+        self.assertEqual(fake.calls, [])
+
     def test_disabled_without_key(self):
         fake = FakeQuery()
         with mock.patch.dict(os.environ, {'REDASH_API_KEY': ''}):
@@ -208,20 +217,57 @@ class RefreshTest(DBTestCase):
         daily = models.load_ping_daily([self.ids['A']], start, end)
         self.assertEqual(list(daily[self.ids['A']]), [start])
 
-    def test_timeout_and_failure(self):
+    def test_timeout_can_be_retried_on_the_next_run(self):
         info = self.refresh(FakeQuery(error=pings.QueryTimeout('slow')))
         self.assertEqual(info['pending'], 'slow')
         self.assertEqual(models.load_ping_days('Firefox', 'release',
                                                day(10)), {})
-        # still running on STMO: asked again at the next run
-        fake = FakeQuery(error=pings.QueryError('HTTP 500'))
-        info = self.refresh(fake, NOW + datetime.timedelta(minutes=5))
-        self.assertEqual(info['error'], 'HTTP 500')
-        # a failure waits failure_retry_minutes
-        self.assertIsNone(self.refresh(fake,
-                                       NOW + datetime.timedelta(minutes=10)))
         self.assertIsNotNone(self.refresh(
-            FakeQuery(), NOW + datetime.timedelta(minutes=25)))
+            FakeQuery(), NOW + datetime.timedelta(minutes=5)))
+
+    def test_query_failure_backs_off(self):
+        info = self.refresh(FakeQuery(error=pings.QueryError('HTTP 500')))
+        self.assert_refresh_backs_off(info, 'HTTP 500')
+
+    def test_nul_in_a_signature(self):
+        invalid = 'bad\x00sig'
+        rows = [
+            ping('release', YESTERDAY, 100.0),
+            ping('release', YESTERDAY, 7.0, signature='A'),
+            ping('release', YESTERDAY, 6.0, signature='unknown'),
+            ping('release', YESTERDAY, 5.0, signature=invalid),
+        ]
+        with mock.patch.object(models, 'series_ids',
+                               wraps=models.series_ids) as lookup:
+            self.refresh(FakeQuery(rows))
+        searched = {sig for call in lookup.call_args_list
+                    for sig in call.args[2]}
+        self.assertNotIn(invalid, searched)
+        daily = models.load_ping_daily([self.ids['A']], YESTERDAY)
+        self.assertEqual(daily[self.ids['A']][YESTERDAY].crashes, 7.0)
+        totals = models.load_ping_days('Firefox', 'release', YESTERDAY)
+        self.assertEqual(totals[YESTERDAY].cutoff, 5.0)
+
+    def test_storing_failure_backs_off(self):
+        with mock.patch.object(pings, 'write',
+                               side_effect=RuntimeError('bad row')):
+            info = self.refresh(FakeQuery())
+        self.assert_refresh_backs_off(info, 'bad row')
+
+    def test_commit_failure_backs_off(self):
+        fake = FakeQuery([ping('release', YESTERDAY, 100.0)])
+        with mock.patch.object(
+                db.session, 'commit', wraps=db.session.commit,
+                side_effect=[RuntimeError('connection lost'), mock.DEFAULT]):
+            info = self.refresh(fake)
+        self.assert_refresh_backs_off(info, 'connection lost')
+        self.assertEqual(models.load_ping_days('Firefox', 'release',
+                                               day(10)), {})
+        delay = pings.settings()['failure_retry_minutes']
+        info = self.refresh(fake, NOW + datetime.timedelta(minutes=delay))
+        self.assertEqual(info['days'], 1)
+        totals = models.load_ping_days('Firefox', 'release', YESTERDAY)
+        self.assertEqual(totals[YESTERDAY].crashes, 100.0)
 
     def test_prune_keeps_totals(self):
         date = day(2)

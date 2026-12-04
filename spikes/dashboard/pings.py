@@ -263,7 +263,7 @@ def due_days(today, now, cfg):
 
 
 def last_failure(now, cfg):
-    """True while a failed query is too recent to try again."""
+    """True during backoff after a recorded failure."""
     row = db.session.get(models.Feed, FEED)
     return row is not None and not row.ok and \
         now - row.fetched_at < datetime.timedelta(
@@ -334,7 +334,10 @@ def write(parsed, start, end, today, now, cfg):
             processed[day] = sigs
         models.upsert(models.PingDay, totals, ['product', 'channel', 'day'])
         if processed:
-            names = {sig for sigs in processed.values() for sig in sigs}
+            # PostgreSQL rejects NUL in text. Preserve the cutoff by
+            # filtering only the lookup.
+            names = {sig for sigs in processed.values() for sig in sigs
+                     if '\x00' not in sig}
             ids = models.series_ids(product, channel, names, create=False)
             models.delete_ping_daily(product, channel, processed)
             models.upsert(models.PingDaily, [
@@ -366,22 +369,27 @@ def maybe_refresh(now, timeout=None):
     info = {'start': start.isoformat(), 'end': end.isoformat()}
     try:
         rows = query(sql, cfg, max_age, timeout=timeout)
+        row_count = len(rows)
+        days = write(parse(rows), start, end, today, now, cfg)
+        models.save_feed(FEED, now, True, row_count)
+        prune(today)
+        db.session.commit()
     except QueryTimeout as ex:
         # still running on STMO: the next run gets it from the cache
         info['pending'] = str(ex)
         return info
-    except QueryError as ex:
+    except Exception as ex:
         db.session.rollback()
-        logger.warning('Dashboard: crash pings failed: %s', ex)
-        models.save_feed(FEED, now, False, 0, str(ex) or None)
+        log = (logger.warning if isinstance(ex, QueryError)
+               else logger.exception)
+        log('Dashboard: crash ping refresh failed: %s', ex)
+        error = str(ex)[:500]
+        models.save_feed(FEED, now, False, 0, error or None)
         db.session.commit()
-        info['error'] = str(ex)
+        info['error'] = error
         return info
-    info['days'] = write(parse(rows), start, end, today, now, cfg)
-    info['rows'] = len(rows)
-    models.save_feed(FEED, now, True, len(rows))
-    prune(today)
-    db.session.commit()
+    info['days'] = days
+    info['rows'] = row_count
     return info
 
 
