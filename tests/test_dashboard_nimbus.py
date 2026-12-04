@@ -5,11 +5,11 @@
 """Nimbus parsing, polling and serving with inline fixtures; no network."""
 
 import datetime
-import os
 import unittest
 
-from spikes import app, db
+from spikes import db
 from spikes.dashboard import events, models, nimbus
+from tests.test_dashboard_pipeline import DBTestCase
 
 
 NOW = datetime.datetime(2026, 10, 28, 9, 0, 0)
@@ -154,31 +154,21 @@ class RecipeTest(unittest.TestCase):
                          ('Fenix', 'beta'))
 
 
-class DBTestCase(unittest.TestCase):
+class PollTest(DBTestCase):
 
     def setUp(self):
-        if os.environ.get('DATABASE_URL') and \
-                not os.environ.get('DASHBOARD_TEST_ALLOW_DB'):
-            self.skipTest('DATABASE_URL is set; refusing to drop its tables'
-                          ' (set DASHBOARD_TEST_ALLOW_DB=1 to allow)')
-        self.ctx = app.app_context()
-        self.ctx.push()
-        models.drop_all()
-        models.create_all()
+        super().setUp()
         nimbus._applied.clear()
+        self.addCleanup(nimbus._applied.clear)
 
-    def tearDown(self):
-        db.session.rollback()
-        models.drop_all()
-        self.ctx.pop()
-        nimbus._applied.clear()
-
-    def events(self):
+    def stored_events(self):
         return {(e.kind, e.ref): e for e in models.load_events(
             TODAY - datetime.timedelta(days=30), product='Firefox')}
 
-
-class PollTest(DBTestCase):
+    def refresh_experimenter(self, now, *recipes):
+        events.refresh(now, fetch=lambda *_: list(recipes),
+                       names=['nimbus-desktop'])
+        db.session.commit()
 
     def baseline(self):
         launched = recipe('new-rollout', targeting=NIGHTLY,
@@ -212,7 +202,7 @@ class PollTest(DBTestCase):
         self.assertEqual(res, {'collections': 2, 'events': 8})
         # No stored state: request full collections.
         self.assertNotIn('_since', fetch.urls[1] + fetch.urls[2])
-        ev = self.events()
+        ev = self.stored_events()
         self.assertEqual(sorted(ev), [
             ('nimbus-change', 'ramped-rollout@20261027171917'),
             ('nimbus-change', 'undated-rollout@20261022212239'),
@@ -291,7 +281,7 @@ class PollTest(DBTestCase):
         self.assertEqual(fetch.urls[1], nimbus.changeset_url(
             DESKTOP, ms('2026-10-28T08:51:00'), ms('2026-10-27T17:19:17')))
         self.assertIn('&_since=%22', fetch.urls[1])
-        ev = self.events()
+        ev = self.stored_events()
         ramp = ev[('nimbus-change', 'ramped-rollout@20261028081000')]
         self.assertEqual(ramp.detail.split(' · ')[:3],
                          ['population 5 % → 100 %', 'enrollment ended',
@@ -310,26 +300,22 @@ class PollTest(DBTestCase):
         self.assertEqual(state['fresh-rollout'].last_modified,
                          ms('2026-10-28T08:40:00'))
         # Experimenter's day-only end must not replace the poller's timestamp.
-        events.refresh(later, fetch=lambda url, *a: [recipe(
+        self.refresh_experimenter(later, recipe(
             'ending-experiment', rollout=False,
-            published='2026-10-21T10:00:00Z', end='2026-10-29')]
-            if 'firefox-desktop' in url else [], names=['nimbus-desktop'])
-        db.session.commit()
-        gone = self.events()[('nimbus-end', 'ending-experiment')]
+            published='2026-10-21T10:00:00Z', end='2026-10-29'))
+        gone = self.stored_events()[('nimbus-end', 'ending-experiment')]
         self.assertEqual(gone.at, datetime.datetime(2026, 10, 28, 8, 50))
 
     def test_experimenter_keeps_the_launch_time(self):
         self.baseline()
-        db.session.commit()
         later = NOW + datetime.timedelta(hours=6)
         # Experimenter knows the day only (no publishedDate)
-        events.refresh(later, fetch=lambda url, *a: [
+        self.refresh_experimenter(
+            later,
             recipe('new-rollout', targeting=NIGHTLY, published=None,
                    start='2026-10-27'),
-            recipe('experimenter-only', published=None, start='2026-10-26')]
-            if 'firefox-desktop' in url else [], names=['nimbus-desktop'])
-        db.session.commit()
-        ev = self.events()
+            recipe('experimenter-only', published=None, start='2026-10-26'))
+        ev = self.stored_events()
         launched = ev[('nimbus-launch', 'new-rollout')]
         self.assertEqual((launched.day, launched.at),
                          (datetime.date(2026, 10, 27),
@@ -339,6 +325,17 @@ class PollTest(DBTestCase):
         only = ev[('nimbus-launch', 'experimenter-only')]
         self.assertEqual((only.day, only.at),
                          (datetime.date(2026, 10, 26), None))
+
+    def test_remote_settings_keeps_the_launch_time(self):
+        self.refresh_experimenter(NOW, recipe('first-seen-in-experimenter'))
+        record = recipe('first-seen-in-experimenter', published=None,
+                        modified='2026-10-27T18:00:00')
+        fetch = Fetch(monitor(**{DESKTOP: record['last_modified']}),
+                      {DESKTOP: [record]})
+        nimbus.poll(NOW, fetch=fetch)
+        launch = self.stored_events()[
+            ('nimbus-launch', 'first-seen-in-experimenter')]
+        self.assertEqual(launch.at, datetime.datetime(2026, 10, 27, 17, 16, 4))
 
     def test_lost_launch_times_are_repaired_once(self):
         stamp = ms('2026-10-27T17:16:14')
@@ -360,7 +357,7 @@ class PollTest(DBTestCase):
         # the collection itself was up to date: one full read, the repair's
         self.assertEqual(fetch.urls, [nimbus.MONITOR,
                                       nimbus.changeset_url(DESKTOP, stamp)])
-        ev = self.events()[('nimbus-launch', 'new-rollout')]
+        ev = self.stored_events()[('nimbus-launch', 'new-rollout')]
         self.assertEqual(ev.at, datetime.datetime(2026, 10, 27, 17, 16, 4))
         self.assertEqual(models.load_feeds()[nimbus.REPAIR_FEED].items, 1)
         nimbus._applied.clear()

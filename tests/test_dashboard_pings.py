@@ -12,13 +12,12 @@ import unittest
 from unittest import mock
 
 from spikes import app, db
-from spikes.dashboard import api, config, models, pings, scoring
+from spikes.dashboard import api, config, models, pings, scoring, versions
 from tests.test_dashboard_pipeline import DBTestCase, seed_channel
 
 
-TODAY = datetime.date(2026, 9, 2)
 NOW = datetime.datetime(2026, 9, 2, 12, 0, 0)
-YESTERDAY = TODAY - datetime.timedelta(days=1)
+TODAY = NOW.date()
 KEY = {'REDASH_API_KEY': 'test-key'}
 
 
@@ -27,18 +26,16 @@ def day(n):
     return TODAY - datetime.timedelta(days=n)
 
 
-def total(channel, d, est, major=150, sampled=None, max_weight=1.0):
-    return {'channel': channel, 'day': d.isoformat(), 'signature': '',
-            'est': est, 'sampled': sampled or int(est),
-            'clients': int(est) // 2, 'max_weight': max_weight,
-            'major': major}
+YESTERDAY = day(1)
 
 
-def sig(channel, d, name, est, sampled=None, clients=None, max_weight=1.0):
-    return {'channel': channel, 'day': d.isoformat(), 'signature': name,
-            'est': est, 'sampled': sampled or int(est),
-            'clients': clients or int(est) // 2,
-            'max_weight': max_weight, 'major': None}
+def ping(channel, date, est, *, signature='', major=150, sampled=None,
+         clients=None, max_weight=1.0):
+    return {'channel': channel, 'day': date.isoformat(),
+            'signature': signature, 'est': est,
+            'sampled': int(est) if sampled is None else sampled,
+            'clients': int(est) // 2 if clients is None else clients,
+            'max_weight': max_weight, 'major': None if signature else major}
 
 
 class QueryTextTest(unittest.TestCase):
@@ -55,9 +52,10 @@ class QueryTextTest(unittest.TestCase):
 
     def test_parse(self):
         parsed = pings.parse([
-            total('release', day(1), 1234.5, major=150, max_weight=3.2),
-            sig('release', day(1), 'A', 600.0, sampled=200, max_weight=3.2),
-            sig('release', day(1), 'B', 12.0),
+            ping('release', day(1), 1234.5, major=150, max_weight=3.2),
+            ping('release', day(1), 600.0, signature='A', sampled=200,
+                 max_weight=3.2),
+            ping('release', day(1), 12.0, signature='B'),
             {'channel': 'release', 'day': 'garbage'},
         ])
         entry = parsed[('release', day(1))]
@@ -97,35 +95,28 @@ class FakeQuery:
         self.calls.append((sql, max_age))
         if self.error is not None:
             raise self.error
-        return [r for r in self.rows if self._in_range(sql, r['day'])]
-
-    @staticmethod
-    def _in_range(sql, d):
-        start, end = sql.split("date BETWEEN '")[1].split("'")[0], \
-            sql.split("' AND '")[1].split("'")[0]
-        return start <= d <= end
+        bounds = sql.partition('date BETWEEN ')[2].split("'", 4)
+        start, end = bounds[1], bounds[3]
+        return [r for r in self.rows if start <= r['day'] <= end]
 
 
 class RefreshTest(DBTestCase):
 
     def setUp(self):
         super().setUp()
-        self.previous = config.override(
+        previous = config.override(
             history_days=10, products=['Firefox'],
             channels={'Firefox': ['beta', 'release']},
             crash_pings={'chunk_days': 7, 'top_signatures': 3,
                          'give_up_days': 4})
+        self.addCleanup(config.restore, previous)
         self.ids = models.series_ids('Firefox', 'release',
                                      ['A', 'B', 'C', 'D'])
         models.series_ids('Firefox', 'release@current', ['A'])
         db.session.commit()
-        self.env = mock.patch.dict(os.environ, KEY)
-        self.env.start()
-
-    def tearDown(self):
-        self.env.stop()
-        config.restore(self.previous)
-        super().tearDown()
+        env = mock.patch.dict(os.environ, KEY)
+        env.start()
+        self.addCleanup(env.stop)
 
     def refresh(self, fake, now=NOW):
         with mock.patch.object(pings, 'query', fake):
@@ -141,11 +132,11 @@ class RefreshTest(DBTestCase):
         rows = []
         for n in range(2, 11):  # yesterday is not processed yet
             for channel in ('beta', 'release'):
-                rows.append(total(channel, day(n), 1000.0 + n))
-            rows += [sig('release', day(n), 'A', 500.0, sampled=100,
+                rows.append(ping(channel, day(n), 1000.0 + n))
+            rows += [ping('release', day(n), 500.0, signature='A', sampled=100,
                          clients=80, max_weight=5.0),
-                     sig('release', day(n), 'B', 50.0),
-                     sig('release', day(n), 'unknown', 20.0)]
+                     ping('release', day(n), 50.0, signature='B'),
+                     ping('release', day(n), 20.0, signature='unknown')]
         fake = FakeQuery(rows)
         info = self.refresh(fake)
         self.assertEqual((info['start'], info['end']),
@@ -178,9 +169,9 @@ class RefreshTest(DBTestCase):
                                        NOW + datetime.timedelta(minutes=10)))
         # an hour later yesterday is asked for again, alone
         later = NOW + datetime.timedelta(minutes=61)
-        fake.rows.append(total('release', YESTERDAY, 900.0, major=151))
-        fake.rows.append(total('beta', YESTERDAY, 300.0, major=152))
-        fake.rows.append(sig('release', YESTERDAY, 'A', 30.0))
+        fake.rows.append(ping('release', YESTERDAY, 900.0, major=151))
+        fake.rows.append(ping('beta', YESTERDAY, 300.0, major=152))
+        fake.rows.append(ping('release', YESTERDAY, 30.0, signature='A'))
         info = self.refresh(fake, later)
         self.assertEqual((info['start'], info['end']),
                          (YESTERDAY.isoformat(), YESTERDAY.isoformat()))
@@ -190,8 +181,8 @@ class RefreshTest(DBTestCase):
         self.assertIsNone(self.refresh(fake, later))
 
     def test_old_days_without_data_are_given_up(self):
-        fake = FakeQuery([total('release', day(2), 10.0),
-                          total('beta', day(2), 10.0)])
+        fake = FakeQuery([ping('release', day(2), 10.0),
+                          ping('beta', day(2), 10.0)])
         self.refresh(fake)
         stored = models.load_ping_days('Firefox', 'release', day(10))
         # within give_up_days: asked for again later
@@ -200,14 +191,22 @@ class RefreshTest(DBTestCase):
         self.assertTrue(stored[day(5)].complete)
         self.assertIsNone(stored[day(5)].crashes)
 
-    def test_stored_day_is_not_erased(self):
-        fake = FakeQuery([total('release', day(2), 10.0)])
-        self.refresh(fake)
-        fake.rows = []
-        with mock.patch.object(pings, 'query', fake):
-            pings.write({}, day(3), day(1), TODAY, NOW, pings.settings())
-        stored = models.load_ping_days('Firefox', 'release', day(3))
-        self.assertEqual(stored[day(2)].crashes, 10.0)
+    def test_only_processed_days_are_replaced(self):
+        cfg = pings.settings()
+        start, end = day(2), day(1)
+        initial = [ping('release', d, 10.0) for d in (start, end)]
+        initial += [ping('release', d, 5.0, signature='A')
+                    for d in (start, end)]
+        pings.write(pings.parse(initial), start, end, TODAY, NOW, cfg)
+
+        updated = pings.parse([ping('release', end, 20.0)])
+        pings.write(updated, start, end, TODAY, NOW, cfg)
+
+        stored = models.load_ping_days('Firefox', 'release', start, end)
+        self.assertEqual({d: r.crashes for d, r in stored.items()},
+                         {start: 10.0, end: 20.0})
+        daily = models.load_ping_daily([self.ids['A']], start, end)
+        self.assertEqual(list(daily[self.ids['A']]), [start])
 
     def test_timeout_and_failure(self):
         info = self.refresh(FakeQuery(error=pings.QueryTimeout('slow')))
@@ -225,37 +224,74 @@ class RefreshTest(DBTestCase):
             FakeQuery(), NOW + datetime.timedelta(minutes=25)))
 
     def test_prune_keeps_totals(self):
-        self.refresh(FakeQuery([total('release', day(2), 10.0),
-                                sig('release', day(2), 'A', 5.0)]))
+        date = day(2)
+        data = pings.parse([ping('release', date, 10.0),
+                            ping('release', date, 5.0, signature='A')])
+        cfg = pings.settings()
+        pings.write(data, date, date, TODAY, NOW, cfg)
         models.prune_pings(TODAY)
         self.assertEqual(models.load_ping_daily(self.ids.values(), day(10)),
                          {})
         self.assertEqual(models.load_ping_days('Firefox', 'release',
-                                               day(2))[day(2)].crashes, 10.0)
+                                               date)[date].crashes, 10.0)
         # an orphan series goes with its ping rows
-        self.refresh(FakeQuery([total('release', day(2), 10.0),
-                                sig('release', day(2), 'A', 5.0)]),
-                     NOW + datetime.timedelta(hours=2))
+        pings.write(data, date, date, TODAY, NOW, cfg)
         models.prune(TODAY, 120, 3, 365, 10, 60, 30, 30)
         self.assertIsNone(models.get_series('Firefox', 'release', 'A'))
+        self.assertEqual(models.load_ping_daily(self.ids.values(), date), {})
+
+
+class CyclesTest(DBTestCase):
+
+    def test_switch_lag(self):
+        starts = [day(30), day(16), day(2)]
+        self.assertEqual(pings.switch_lag([day(28), day(14)], starts), 2)
+        # no release before, or too long after one: not a switch
+        self.assertEqual(pings.switch_lag([day(40)], starts), 0)
+        self.assertEqual(pings.switch_lag([day(2)], [day(20)]), 0)
+
+    def test_cycles_follow_the_ingest(self):
+        # releases 30 and 16 days ago, the next one in 12 days; the
+        # ingest moves two days after each
+        releases = versions.Cycles([
+            versions.CycleData(day(30), day(16), '150', {}),
+            versions.CycleData(day(16), TODAY + datetime.timedelta(days=12),
+                               '151', {}),
+            versions.CycleData(TODAY + datetime.timedelta(days=12), None,
+                               '152', {})])
+        rows = [ping('nightly', day(n), 100.0,
+                     major=152 if n > 14 else 153) for n in range(1, 25)]
+        previous = config.override(channels={'Firefox': ['nightly']})
+        self.addCleanup(config.restore, previous)
+        pings.write(pings.parse(rows), day(24), day(1), TODAY, NOW,
+                    pings.settings())
+        with mock.patch.object(versions, 'cycles_for',
+                               return_value=releases):
+            c = pings.cycles('Firefox', 'nightly@current', TODAY)
+        self.assertEqual([(r.start, r.end, r.label) for r in c.rows], [
+            (day(28), day(14), '152'),  # starts at the release before it
+            (day(14), TODAY + datetime.timedelta(days=14), '153'),
+            (TODAY + datetime.timedelta(days=14), None, None)])
+        self.assertEqual(list(c.phase([day(14), TODAY])), [0, 14])
 
 
 class ApiPingsTest(DBTestCase):
 
     def setUp(self):
         super().setUp()
-        self.previous = config.override(products=['Firefox'],
-                                        channels={'Firefox': ['release']},
-                                        scopes=['all'])
+        previous = config.override(products=['Firefox'],
+                                   channels={'Firefox': ['release']},
+                                   scopes=['all'])
+        self.addCleanup(config.restore, previous)
         self.ids = seed_channel('Firefox', 'release', TODAY, NOW)
         scoring.score_channel('Firefox', 'release', TODAY, NOW)
         rows = []
         for n in range(1, 15):
-            rows.append(total('release', day(n), 50000.0 + n, major=150,
+            rows.append(ping('release', day(n), 50000.0 + n, major=150,
                               max_weight=4.0))
-            rows.append(sig('release', day(n), 'spiking', 900.0 + n,
+            rows.append(ping('release', day(n), 900.0 + n, signature='spiking',
                             sampled=300, clients=250, max_weight=4.0))
-            rows.append(sig('release', day(n), 'stable', 400.0,
+            rows.append(ping('release', day(n), 400.0, signature='stable',
                             sampled=100, clients=90, max_weight=4.0))
         pings.write(pings.parse(rows), day(14), day(1), TODAY, NOW,
                     dict(pings.settings(), top_signatures=2))
@@ -265,26 +301,28 @@ class ApiPingsTest(DBTestCase):
         run.message = json.dumps({'pending_units': 0})
         db.session.commit()
         self.client = app.test_client()
-        self.patches = [mock.patch.object(api, 'today_utc',
-                                          return_value=TODAY),
-                        mock.patch.object(models, 'utcnow',
-                                          return_value=NOW),
-                        mock.patch.object(api, 'releases', return_value=[]),
-                        mock.patch.object(api, 'next_release',
-                                          return_value=None)]
-        for p in self.patches:
-            p.start()
+        patches = (
+            mock.patch.object(api, 'today_utc', return_value=TODAY),
+            mock.patch.object(models, 'utcnow', return_value=NOW),
+            mock.patch.object(api, 'releases', return_value=[]),
+            mock.patch.object(api, 'next_release', return_value=None),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def tearDown(self):
-        for p in self.patches:
-            p.stop()
-        config.restore(self.previous)
-        super().tearDown()
+    def view(self, endpoint, **params):
+        response = self.client.get('/dashboard/api/' + endpoint,
+                                   query_string=params)
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()
+
+    def channel(self, **params):
+        return self.view('channel', product='Firefox', channel='release',
+                         days=30, **params)
 
     def test_channel(self):
-        r = self.client.get('/dashboard/api/channel?product=Firefox'
-                            '&channel=release&days=30')
-        d = r.get_json()
+        d = self.channel()
         p = d['daily']['pings']
         self.assertEqual(len(p['crashes']), len(d['daily']['start']))
         i = d['daily']['start'].index(day(1).isoformat())
@@ -292,9 +330,7 @@ class ApiPingsTest(DBTestCase):
                          (50001.0, 150, False))
         self.assertIsNone(p['crashes'][d['daily']['start'].index(
             TODAY.isoformat())])
-        self.assertEqual(d['pings']['day'], day(1).isoformat())
-        self.assertEqual(len(d['pings']['recent']), 7)
-        self.assertGreater(d['pings']['recent'][0]['reports'], 10000)
+        self.assertNotIn('pings', d)
         rows = {r['signature']: r for r in d['signatures']}
         self.assertEqual(rows['spiking']['pings']['crashes'], 901.0)
         self.assertEqual(rows['spiking']['pings']['day'],
@@ -303,10 +339,39 @@ class ApiPingsTest(DBTestCase):
         self.assertIsNone(rows['dropping']['pings']['crashes'])
         self.assertEqual(rows['dropping']['pings']['below'], 400.0)
 
+    def test_forecast(self):
+        d = self.channel()
+        p, start = d['daily']['pings'], d['daily']['start']
+        last = start.index(day(1).isoformat())
+        # none on processed days, then every day from today to the horizon
+        self.assertEqual(p['forecast'][:last + 1], [None] * (last + 1))
+        self.assertTrue(d['daily']['future'][-1])
+        self.assertTrue(all(v is not None for v in p['forecast'][last + 1:]))
+        for v in p['forecast'][last + 1:]:
+            self.assertAlmostEqual(v, 50000, delta=2500)
+
+    def test_forecast_when_yesterday_is_not_processed(self):
+        models.PingDay.query.filter_by(day=day(1)).delete()
+        db.session.commit()
+        api.forget_caches()
+        d = self.channel()
+        p, start = d['daily']['pings'], d['daily']['start']
+        self.assertIsNone(p['crashes'][start.index(day(1).isoformat())])
+        self.assertIsNotNone(p['forecast'][start.index(day(1).isoformat())])
+        self.assertIsNone(p['forecast'][start.index(day(2).isoformat())])
+
+    def test_weekly_forecast(self):
+        d = self.channel(granularity='week')
+        p = d['daily']['pings']
+        cur = d['daily']['partial'].index(True)
+        # the processed days of the week and the forecast of the rest
+        self.assertLess(p['days'][cur], 7)
+        self.assertGreater(p['forecast'][cur], p['crashes'][cur])
+        self.assertAlmostEqual(p['forecast'][cur], 7 * 50000, delta=7 * 2500)
+        self.assertIsNone(p['forecast'][cur - 1])
+
     def test_weekly(self):
-        d = self.client.get('/dashboard/api/channel?product=Firefox'
-                            '&channel=release&days=30&granularity=week'
-                            ).get_json()
+        d = self.channel(granularity='week')
         p = d['daily']['pings']
         full = [i for i, n in enumerate(p['days']) if n == 7]
         self.assertTrue(full)
@@ -314,24 +379,26 @@ class ApiPingsTest(DBTestCase):
         self.assertIsNone(p['clients'][full[0]])
 
     def test_signature(self):
-        d = self.client.get('/dashboard/api/signature?product=Firefox'
-                            '&channel=release&days=30&signature=spiking'
-                            ).get_json()
-        recent = d['pings']['recent']
-        self.assertEqual(recent[0]['day'], day(1).isoformat())
-        self.assertEqual((recent[0]['crashes'], recent[0]['sampled'],
-                          recent[0]['clients']), (901.0, 300, 250))
-        self.assertGreater(recent[0]['reports'], 0)
+        d = self.view('signature', product='Firefox', channel='release',
+                      days=30, signature='spiking')
         self.assertEqual(d['row']['pings']['crashes'], 901.0)
+        p = d['daily']['pings']
+        i = d['daily']['start'].index(day(1).isoformat())
+        self.assertEqual((p['crashes'][i], p['sampled'][i], p['clients'][i]),
+                         (901.0, 300, 250))
         i = d['daily']['start'].index(day(3).isoformat())
         self.assertEqual(d['daily']['pings']['crashes'][i], 903.0)
+        i = d['daily']['start'].index(TODAY.isoformat())
+        self.assertAlmostEqual(p['forecast'][i], 900, delta=60)
 
     def test_unsupported_channel_and_summary(self):
-        self.assertIsNone(api.pings_daily('Firefox', 'esr', None, {
-            'start': [TODAY.isoformat()], 'granularity': 'day'}, TODAY))
-        self.assertIsNone(api.pings_summary('Fenix', 'release', None, None,
-                                            TODAY))
-        d = self.client.get('/dashboard/api/summary?scope=all').get_json()
+        self.assertEqual(api.pings_daily('Firefox', 'esr', None, {
+            'start': [TODAY.isoformat()], 'granularity': 'day'}, TODAY),
+            (None, None))
+        self.assertEqual(api.pings_daily('Fenix', 'release', None, {
+            'start': [TODAY.isoformat()], 'granularity': 'day'}, TODAY),
+            (None, None))
+        d = self.view('summary', scope='all')
         self.assertTrue(d['pings_available'])
         for a in d['alerts']:
             self.assertIn('pings', a)

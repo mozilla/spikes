@@ -616,7 +616,7 @@ def refresh(now, fetch=None, names=None):
         r['updated_at'] = now
         unique[(r['kind'], r['ref'])] = r
     # Experimenter may only know the day of a launch Remote Settings timed
-    nimbus.keep_launch_times(list(unique.values()))
+    nimbus.keep_launch_times(unique.values())
     models.upsert(models.Event, [r for r in unique.values()
                                  if r['kind'] not in IMMUTABLE_KINDS],
                   ['kind', 'ref'])

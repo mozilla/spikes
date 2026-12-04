@@ -15,7 +15,6 @@ import {
   lineChart,
   miniFactors,
   parseDay,
-  pingsChart,
   sparkline,
   WDAYS,
   zoneLabel,
@@ -38,7 +37,6 @@ const SEV_RANK = {
   ok: 6,
 };
 const CHART_HEIGHT = 280;
-const PINGS_HEIGHT = 200;
 const PINGS_KEY = "dashboard.pings"; // localStorage: the toolbar toggle
 const ALL = { all: true }; // the cross-channel view
 const ALL_KEY = "all";
@@ -68,7 +66,7 @@ const app = {
   events: [], // platform events, grouped per day and source
   eventsData: null,
   account: null, // /api/me: { enabled, user: { email, name, picture } | null, domains }
-  showPings: readPingsPref(), // the crash pings chart and column
+  showPings: readPingsPref(), // the crash pings line and columns
 };
 
 const $ = id => document.getElementById(id);
@@ -903,7 +901,7 @@ function pingsShown() {
 /** The Pings column: in the cross-channel table, or on a channel that has
  * crash pings. */
 function pingsColumn(withChannel) {
-  return pingsShown() && (withChannel || !!app.channel?.pings);
+  return pingsShown() && (withChannel || !!app.channel?.daily?.pings);
 }
 
 function renderPingsToggle(s) {
@@ -922,7 +920,7 @@ function setShowPings(on) {
   if (isAll(app.selected)) {
     renderAlerts(app.summary);
   } else if (app.channel) {
-    renderPingsChart(app.channel);
+    renderCharts(app.channel);
     renderSignatures();
   }
   for (const st of app.expanded.values()) {
@@ -936,9 +934,6 @@ function setShowPings(on) {
 function pingsScope(major) {
   return major ? `Firefox ${major} desktop` : "Firefox desktop";
 }
-
-const PINGS_NOTE =
-  "Firefox sends a crash ping for every crash, whether or not the crash report is submitted. Mozilla's ingest processes one major version per channel (release N, beta N+1, nightly N+2) on Windows, macOS and Linux: every ping on nightly and beta, a sample on release, from which the counts are estimated (≈).";
 
 function pingCellTitle(p) {
   if (!p) {
@@ -954,125 +949,38 @@ function pingCellTitle(p) {
     : `${what}: none`;
 }
 
+function clientsCellTitle(p) {
+  if (!p) {
+    return "No crash pings for this channel";
+  }
+  if (p.crashes == null) {
+    return "Not among the day's largest signatures in crash pings";
+  }
+  if (!p.sampled) {
+    return `No crash ping on ${fmtDateLong(parseDay(p.day))}`;
+  }
+  const of = p.exact
+    ? `the ${plural(p.sampled, "crash ping")} of ${fmtDateLong(parseDay(p.day))}`
+    : `the ${plural(p.sampled, "crash ping")} sampled on ${fmtDateLong(parseDay(p.day))} (more clients crashed: only a sample is processed)`;
+  return `${plural(p.clients, "distinct client")} among ${of}`;
+}
+
+function clientsCell(row) {
+  const p = row.pings;
+  const title = clientsCellTitle(p);
+  const shown = p?.crashes != null && p.sampled ? fmtInt(p.clients) : "—";
+  return el("td", { class: "num", title }, shown, hidden(` (${title})`));
+}
+
 function pingCell(row) {
   const p = row.pings;
   const title = pingCellTitle(p);
   return el(
     "td",
     { class: "num", title },
-    p ? fmtPings(p.crashes, { exact: p.exact, below: p.below }) : "—",
+    p ? fmtPings(p.crashes, p) : "—",
     hidden(` (${title})`)
   );
-}
-
-/** Spec of a crash pings chart from a payload's daily block. */
-function pingsSpec(data, extra) {
-  const daily = data.daily || {};
-  const p = daily.pings || {};
-  return {
-    ...p,
-    dates: daily.start || [],
-    granularity: daily.granularity,
-    reports: daily.observed,
-    reportsLabel:
-      data.scope && data.scope !== "all"
-        ? `crash reports (${SCOPE_TAG[data.scope].replace(/s$/, "")})`
-        : "crash reports (all versions)",
-    releases: data.releases || app.channel?.releases || [],
-    height: PINGS_HEIGHT,
-    ...extra,
-  };
-}
-
-function renderPingsChart(ch) {
-  const card = $("pings-card");
-  const on = pingsShown() && !!ch.daily?.pings;
-  card.hidden = !on;
-  if (!on) {
-    app.charts.pings?.destroy();
-    delete app.charts.pings;
-    return;
-  }
-  $("pings-sub").textContent = pingsScope(ch.pings?.major);
-  card.title = PINGS_NOTE;
-  const spec = pingsSpec(ch, {
-    ariaLabel: `Crash pings, ${ch.product} ${ch.channel}`,
-  });
-  if (app.charts.pings) {
-    app.charts.pings.update(spec);
-  } else {
-    app.charts.pings = pingsChart($("pings-chart"), spec);
-  }
-}
-
-/** The numbers of the signature panel, whatever the toggle: the last
- * processed days of crash pings next to the crash reports. */
-function signaturePings(data) {
-  const p = data.pings;
-  if (!p) {
-    return null;
-  }
-  const box = el("div", { class: "detail-pings full" });
-  if (!p.recent.length) {
-    box.append(el("p", {}, "No crash pings processed for this channel yet."));
-    return box;
-  }
-  const scope = data.row?.scope || app.scope;
-  const reports =
-    scope === "all"
-      ? "Crash reports (all versions)"
-      : `Crash reports (${SCOPE_TAG[scope].replace(/s$/, "")})`;
-  box.append(
-    el(
-      "p",
-      { title: PINGS_NOTE },
-      `Crash pings, ${pingsScope(p.major)}: what Firefox counted, submitted or not. `,
-      p.recent.some(r => !r.exact)
-        ? "≈ marks an estimate from a sample."
-        : "Every ping was processed."
-    ),
-    el(
-      "table",
-      {},
-      el(
-        "thead",
-        {},
-        el(
-          "tr",
-          {},
-          ...[
-            "Day",
-            "Crash pings",
-            "Pings processed",
-            "Clients",
-            reports,
-            "Version",
-          ].map(t => el("th", { scope: "col" }, t))
-        )
-      ),
-      el(
-        "tbody",
-        {},
-        ...p.recent.map(r =>
-          el(
-            "tr",
-            {},
-            el("td", {}, fmtDateLong(parseDay(r.day))),
-            el(
-              "td",
-              {},
-              fmtPings(r.crashes, { exact: r.exact, below: r.below })
-            ),
-            el("td", {}, fmtInt(r.sampled)),
-            el("td", {}, fmtInt(r.clients)),
-            el("td", {}, fmtInt(r.reports)),
-            el("td", {}, r.major ? String(r.major) : "—")
-          )
-        )
-      )
-    )
-  );
-  return box;
 }
 
 /** Switch scope.  From the toggle the selection is kept (the hash gets its
@@ -1605,7 +1513,22 @@ function dailySpec(data, extra) {
     events: eventsFor(productOf(data)),
     nimbus: data.nimbus || [],
     height: CHART_HEIGHT,
+    ...pingsArrays(pingsShown() ? daily.pings : null),
     ...extra,
+  };
+}
+
+/** The daily block's crash pings as the daily chart's arrays (none: no
+ * line). */
+function pingsArrays(p) {
+  return {
+    pings: p?.crashes || null,
+    pingsExact: p?.exact || null,
+    pingsBelow: p?.below || null,
+    pingsClients: p?.clients || null,
+    pingsMajor: p?.major || null,
+    pingsDays: p?.days || null,
+    pingsForecast: p?.forecast || null,
   };
 }
 
@@ -1647,7 +1570,6 @@ function renderCharts(ch) {
     app.charts.intraday = barChart($("intraday-chart"), hourly);
     app.charts.daily = lineChart($("daily-chart"), daily);
   }
-  renderPingsChart(ch);
 }
 
 // ----------------------------------------------------------- model explanation
@@ -1894,6 +1816,7 @@ const SORTERS = {
   recent: r => r.recent?.excess ?? null,
   installs: r => r.installs,
   pings: r => r.pings?.crashes ?? r.pings?.below ?? null,
+  ping_clients: r => (r.pings?.crashes != null ? r.pings.clients : null),
   since: r => (isFlagged(r) ? sinceValue(r) : null),
   trend: r => r.level_change_28,
   bug: r => shownBug(r)?.id ?? null,
@@ -2005,6 +1928,16 @@ function columns(withChannel) {
           hint: "crash pings on the latest processed day",
           title:
             "Crash pings on the latest day the ingest processed (yesterday at best), Firefox desktop: every crash, submitted or not. ≈ is an estimate from a sample.",
+        }
+      : null,
+    pingsColumn(withChannel)
+      ? {
+          key: "ping_clients",
+          label: "Clients",
+          num: true,
+          hint: "distinct clients among those crash pings",
+          title:
+            "Distinct clients among the crash pings the ingest processed that day: every ping on nightly and beta, a sample on release (more clients crashed). Few clients for many pings is a crash loop.",
         }
       : null,
     { key: "since", label: "Since" },
@@ -2266,7 +2199,7 @@ function renderRow(row, withChannel) {
   }
   tr.append(inst);
   if (pingsColumn(withChannel)) {
-    tr.append(pingCell(row));
+    tr.append(pingCell(row), clientsCell(row));
   }
   tr.append(
     el("td", { class: "since" }, isFlagged(row) ? sinceText(row) : "—")
@@ -2525,22 +2458,13 @@ function createSignaturePanel(st) {
   st.statusEl.textContent = "Details loaded";
   st.modelEl = el("p", { class: "detail-model full" });
   st.noteEl = el("p", { class: "detail-note full", hidden: true });
-  st.pingsEl = el("div", { class: "full", hidden: true });
   st.intradayEl = el("div");
   st.dailyEl = el("div");
-  st.pingsChartEl = el("div");
-  st.pingsCard = el(
-    "div",
-    { class: "chart-card full", hidden: true, title: PINGS_NOTE },
-    el("h3", {}, "Crash pings"),
-    st.pingsChartEl
-  );
   st.panel = el(
     "div",
     { class: "detail-panel" },
     st.modelEl,
     st.noteEl,
-    st.pingsEl,
     el(
       "div",
       { class: "chart-card" },
@@ -2557,8 +2481,7 @@ function createSignaturePanel(st) {
       { class: "chart-card" },
       el("h3", {}, "Daily crashes"),
       st.dailyEl
-    ),
-    st.pingsCard
+    )
   );
   st.td.replaceChildren(st.statusEl, st.panel);
   for (const c of Object.values(st.charts)) {
@@ -2592,28 +2515,6 @@ function renderSignaturePanel(st) {
   } else {
     st.charts.intraday.update(hourly);
     st.charts.daily.update(daily);
-  }
-  const numbers = signaturePings(data);
-  st.pingsEl.hidden = !numbers;
-  st.pingsEl.replaceChildren(...(numbers ? [numbers] : []));
-  const chartOn = pingsShown() && !!data.daily?.pings;
-  st.pingsCard.hidden = !chartOn;
-  if (!chartOn) {
-    st.charts.pings?.destroy();
-    delete st.charts.pings;
-  } else {
-    const spec = pingsSpec(
-      { ...data, scope: r.scope },
-      {
-        ariaLabel: `Crash pings, ${short}`,
-        emptyMessage: "No crash pings for this signature in this range",
-      }
-    );
-    if (st.charts.pings) {
-      st.charts.pings.update(spec);
-    } else {
-      st.charts.pings = pingsChart(st.pingsChartEl, spec);
-    }
   }
 }
 

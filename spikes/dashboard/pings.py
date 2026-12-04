@@ -33,7 +33,7 @@ import sqlalchemy as sa
 
 from spikes import db
 from spikes.logger import logger
-from . import config, models
+from . import config, models, versions
 
 
 FEED = 'crash-pings'
@@ -115,17 +115,14 @@ def query(sql, cfg, max_age, timeout=None):
     Raises QueryTimeout when the result is not there within the deadline
     (the job keeps running on STMO: the same query text gets its result
     from the cache later) and QueryError when it failed."""
-    session = requests.Session()
-    session.headers.update({'Authorization': 'Key ' + cfg['key'],
-                            'User-Agent': USER_AGENT})
     base = cfg['url'].rstrip('/')
-    deadline = time.monotonic() + (timeout or cfg['timeout_seconds'])
+    timeout = timeout or cfg['timeout_seconds']
+    deadline = time.monotonic() + timeout
 
     def left(cap):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise QueryTimeout('no result within {}s'.format(
-                timeout or cfg['timeout_seconds']))
+            raise QueryTimeout('no result within {}s'.format(timeout))
         return min(cap, remaining)
 
     def call(method, path, cap, **kwargs):
@@ -140,23 +137,26 @@ def query(sql, cfg, max_age, timeout=None):
             raise QueryError('HTTP {} on {}'.format(r.status_code, path))
         return r.json()
 
-    body = call('POST', '/api/query_results', 30, json={
-        'data_source_id': cfg['data_source_id'], 'query': sql,
-        'parameters': {}, 'max_age': int(max_age)})
-    result = body.get('query_result')
-    job = body.get('job') or {}
-    while result is None:
-        status = job.get('status')
-        if status == 3:
-            result = call('GET', '/api/query_results/{}'.format(
-                job['query_result_id']), 60)['query_result']
-            break
-        if status in (4, 5) or not job.get('id'):
-            raise QueryError('query failed: {}'.format(
-                str(job.get('error'))[:200]))
-        time.sleep(left(POLL_SECONDS))
-        job = call('GET', '/api/jobs/{}'.format(job['id']), 30).get(
-            'job') or {}
+    with requests.Session() as session:
+        session.headers.update({'Authorization': 'Key ' + cfg['key'],
+                                'User-Agent': USER_AGENT})
+        body = call('POST', '/api/query_results', 30, json={
+            'data_source_id': cfg['data_source_id'], 'query': sql,
+            'parameters': {}, 'max_age': int(max_age)})
+        result = body.get('query_result')
+        job = body.get('job') or {}
+        while result is None:
+            status = job.get('status')
+            if status == 3:
+                result = call('GET', '/api/query_results/{}'.format(
+                    job['query_result_id']), 60)['query_result']
+                break
+            if status in (4, 5) or not job.get('id'):
+                raise QueryError('query failed: {}'.format(
+                    str(job.get('error'))[:200]))
+            time.sleep(left(POLL_SECONDS))
+            job = call('GET', '/api/jobs/{}'.format(job['id']),
+                       30).get('job') or {}
     data = result.get('data') or {}
     rows = data.get('rows') or []
     logger.info('Dashboard: crash pings, %d rows, %s bytes scanned',
@@ -251,9 +251,10 @@ def due_days(today, now, cfg):
     yesterday = today - datetime.timedelta(days=1)
     retry = datetime.timedelta(minutes=cfg['retry_minutes'])
     due = set()
+    days = _days(start, yesterday)
     for product, channel in pairs(cfg):
         known = models.load_ping_days(product, channel, start, yesterday)
-        for day in _days(start, yesterday):
+        for day in days:
             row = known.get(day)
             if row is None or (not row.complete and
                                now - row.checked_at >= retry):
@@ -310,50 +311,39 @@ def write(parsed, start, end, today, now, cfg):
     number of (channel, day) stored with data."""
     give_up = today - datetime.timedelta(days=cfg['give_up_days'])
     top = int(cfg['top_signatures'])
+    days = _days(start, end)
     stored = 0
     for product, channel in pairs(cfg):
         known = models.load_ping_days(product, channel, start, end)
-        names = {sig for (c, _), e in parsed.items() if c == channel
-                 for sig in e['signatures']}
-        ids = models.series_ids(product, channel, names, create=False)
-        channel_ids = sa.select(models.Series.id).where(
-            models.Series.product == product,
-            models.Series.channel == channel)
-        for day in _days(start, end):
+        processed = {}
+        totals = []
+        for day in days:
             entry = parsed.get((channel, day))
-            row = known.get(day)
+            key = dict(product=product, channel=channel, day=day,
+                       checked_at=now)
             if entry is None or entry['total'] is None:
-                if row is not None and row.crashes is not None:
-                    continue
-                models.upsert(models.PingDay, [{
-                    'product': product, 'channel': channel, 'day': day,
-                    'complete': day < give_up, 'checked_at': now}],
-                    ['product', 'channel', 'day'])
+                row = known.get(day)
+                if row is None or row.crashes is None:
+                    totals.append(dict(key, complete=day < give_up))
                 continue
             sigs = entry['signatures']
-            # smaller signatures were cut: absent ones are below that
-            cutoff = min((v['crashes'] for v in sigs.values()), default=0) \
+            cutoff = min((v['crashes'] for v in sigs.values()), default=0.0) \
                 if len(sigs) >= top else 0.0
-            models.upsert(models.PingDay, [dict(
-                entry['total'], product=product, channel=channel, day=day,
-                cutoff=cutoff, complete=True, checked_at=now)],
-                ['product', 'channel', 'day'])
-            db.session.execute(sa.delete(models.PingDaily).where(
-                models.PingDaily.day == day,
-                models.PingDaily.series_id.in_(channel_ids)))
+            totals.append(dict(entry['total'], **key, cutoff=cutoff,
+                               complete=True))
+            processed[day] = sigs
+        models.upsert(models.PingDay, totals, ['product', 'channel', 'day'])
+        if processed:
+            names = {sig for sigs in processed.values() for sig in sigs}
+            ids = models.series_ids(product, channel, names, create=False)
+            models.delete_ping_daily(product, channel, processed)
             models.upsert(models.PingDaily, [
                 dict(v, series_id=ids[sig], day=day)
+                for day, sigs in processed.items()
                 for sig, v in sigs.items() if sig in ids],
                 ['series_id', 'day'])
-            stored += 1
+            stored += len(processed)
     return stored
-
-
-def _feed(now, ok, items, message=None):
-    models.upsert(models.Feed, [{'name': FEED, 'fetched_at': now, 'ok': ok,
-                                 'items': items,
-                                 'message': (message or '')[:200] or None}],
-                  ['name'])
 
 
 def maybe_refresh(now, timeout=None):
@@ -383,13 +373,13 @@ def maybe_refresh(now, timeout=None):
     except QueryError as ex:
         db.session.rollback()
         logger.warning('Dashboard: crash pings failed: %s', ex)
-        _feed(now, False, 0, str(ex))
+        models.save_feed(FEED, now, False, 0, str(ex) or None)
         db.session.commit()
         info['error'] = str(ex)
         return info
     info['days'] = write(parse(rows), start, end, today, now, cfg)
     info['rows'] = len(rows)
-    _feed(now, True, len(rows))
+    models.save_feed(FEED, now, True, len(rows))
     prune(today)
     db.session.commit()
     return info
@@ -403,11 +393,53 @@ def prune(today):
 # Reading (API)
 # --------------------------------------------------------------------------
 
-def ping_series_ids(product, channel_key, signatures):
-    """``signature -> id`` of the series the pings of *signatures* are
-    stored under (the ``all`` scope's)."""
-    real, scope = config.split_channel(channel_key)
-    return models.series_ids(product, real, signatures, create=False)
+MAX_SWITCH_LAG_DAYS = 13  # a later change is not that release's switch
+
+
+def switch_lag(switches, starts):
+    """Median days from a release to the ingest's switch of major: the
+    switch follows the release calendar by a day or two."""
+    lags = []
+    for day in switches:
+        before = [s for s in starts if s <= day]
+        if before and (day - max(before)).days <= MAX_SWITCH_LAG_DAYS:
+            lags.append((day - max(before)).days)
+    lags.sort()
+    return lags[len(lags) // 2] if lags else 0
+
+
+def cycles(product, channel_key, today):
+    """The ingest's version cycles of a channel (:class:`versions.Cycles`):
+    one per sampled major, from the day the ingest moved to it.  Every
+    channel moves on the same day, a day or two after the release
+    (release N, beta N+1, nightly N+2): neither the merge calendar of
+    nightly nor the first betas tell when.  The next switches are the
+    release calendar's next starts plus the median lag seen so far; the
+    first cycle stored starts at the release before it."""
+    real, _ = config.split_channel(channel_key)
+    days = models.load_ping_days(
+        product, real, today - datetime.timedelta(days=retention_days()))
+    switches = []  # (day, major)
+    for day in sorted(days):
+        major = days[day].major
+        if major and (not switches or switches[-1][1] != major):
+            switches.append((day, major))
+    release = versions.cycles_for(
+        product, config.channel_key('release', config.SCOPE_CURRENT))
+    starts = sorted(r.start for r in release.rows) if release else []
+    lag = datetime.timedelta(days=switch_lag([d for d, _ in switches[1:]],
+                                             starts))
+    if switches:
+        first = [s + lag for s in starts if s + lag <= switches[0][0]]
+        if first:
+            switches[0] = (max(first), switches[0][1])
+        last = switches[-1][0]
+        switches += [(s + lag, None) for s in starts if s + lag > last]
+    rows = [versions.CycleData(day, switches[i + 1][0]
+                               if i + 1 < len(switches) else None,
+                               str(major) if major else None, {})
+            for i, (day, major) in enumerate(switches)]
+    return versions.Cycles(rows)
 
 
 def latest_day(product, channel_key, today):

@@ -62,6 +62,24 @@ export function fill(node, ...children) {
   node.replaceChildren(...children.filter(keep));
 }
 
+export function dataTable(columns, rows, caption) {
+  return el(
+    "table",
+    {},
+    caption && el("caption", { class: "visually-hidden" }, caption),
+    el(
+      "thead",
+      {},
+      el("tr", {}, ...columns.map(c => el("th", { scope: "col" }, c)))
+    ),
+    el(
+      "tbody",
+      {},
+      ...rows.map(r => el("tr", {}, ...r.map(v => el("td", {}, v))))
+    )
+  );
+}
+
 export function svg(tag, attrs = {}) {
   const node = document.createElementNS(SVG_NS, tag);
   setAttrs(node, attrs);
@@ -97,6 +115,9 @@ export function fmtCompact(n) {
     (a >= 10 || Number.isInteger(a) ? String(Math.round(a)) : a.toFixed(1))
   );
 }
+
+/** Tick labels: "1M", "250k", "1.5k". */
+const fmtAxisCompact = t => fmtCompact(t).replace(/\.0(?=[kM])/, "");
 
 export function fmtSigned(n, compact = false) {
   if (n == null) {
@@ -305,20 +326,25 @@ function roundedBar(x, y, w, h, r) {
  * the data that is only built when shown. */
 function frame(container, { legend = [], buttons = [] }) {
   container.classList.add("chart");
+  const legendItems = {};
   const legendEl = el(
     "div",
     { class: "chart-legend" },
-    ...legend.map(item =>
-      el(
+    ...legend.map(item => {
+      const span = el(
         "span",
-        { class: "lg" },
+        { class: "lg", hidden: item.hidden },
         el("i", {
           class: `lg-key${item.kind ? ` lg-${item.kind}` : ""}`,
           style: `--c:${item.color}`,
         }),
         item.label
-      )
-    )
+      );
+      if (item.key) {
+        legendItems[item.key] = span;
+      }
+      return span;
+    })
   );
   const actions = el("div", { class: "chart-actions" });
   const tip = el("div", { class: "chart-tooltip", hidden: true });
@@ -336,7 +362,7 @@ function frame(container, { legend = [], buttons = [] }) {
     table
   );
 
-  const f = { container, plot, tip, buttons: {} };
+  const f = { container, plot, tip, buttons: {}, legend: legendItems };
   for (const b of buttons) {
     const btn = el(
       "button",
@@ -359,6 +385,7 @@ function frame(container, { legend = [], buttons = [] }) {
 
   /** Replace the drawing with a new svg, or with a message when empty. */
   f.show = content => {
+    f.nimbusList?.close();
     plot.querySelector("svg, .chart-empty")?.remove();
     plot.prepend(
       typeof content === "string"
@@ -378,23 +405,7 @@ function frame(container, { legend = [], buttons = [] }) {
         ? (focused.getAttribute("data-key") ?? "")
         : null;
     const top = table.scrollTop;
-    table.replaceChildren(
-      el(
-        "table",
-        {},
-        el("caption", { class: "visually-hidden" }, caption),
-        el(
-          "thead",
-          {},
-          el("tr", {}, ...columns.map(c => el("th", { scope: "col" }, c)))
-        ),
-        el(
-          "tbody",
-          {},
-          ...rows().map(r => el("tr", {}, ...r.map(v => el("td", {}, v))))
-        )
-      )
-    );
+    table.replaceChildren(dataTable(columns, rows(), caption));
     table.scrollTop = top;
     if (refocus != null) {
       const again = table.querySelector(`[data-key="${CSS.escape(refocus)}"]`);
@@ -409,6 +420,7 @@ function frame(container, { legend = [], buttons = [] }) {
     }
   };
   f.showTable = on => {
+    f.nimbusList?.close();
     table.hidden = !on;
     plot.hidden = on;
     if (on && pendingTable) {
@@ -429,6 +441,7 @@ function frame(container, { legend = [], buttons = [] }) {
   };
   f.destroy = () => {
     f.ro?.disconnect();
+    f.nimbusList?.close();
     container.textContent = "";
   };
   return f;
@@ -663,6 +676,35 @@ function yAxis(root, ticks, y, left, right, format) {
   }
 }
 
+function dateAxis(root, box, dates, x) {
+  const { left, right, bottom } = box;
+  root.append(
+    svg("line", {
+      class: "baseline",
+      x1: left,
+      x2: right,
+      y1: bottom,
+      y2: bottom,
+    })
+  );
+  for (const tick of dateTicks(dates, right - left)) {
+    const tx = x(tick.ms);
+    if (tx >= left && tx <= right) {
+      root.append(
+        svg("text", {
+          x: tx,
+          y: bottom + 16,
+          "text-anchor": "middle",
+          text: tick.label,
+        })
+      );
+    }
+  }
+}
+
+const dateBucketTitle = (day, weekly) =>
+  weekly ? `Week of ${fmtDate(day, true)}` : fmtDateLong(day);
+
 /** Width of the y axis labels for these ticks. */
 function axisWidth(ticks) {
   return 10 + Math.max(...ticks.map(t => fmtInt(t).length)) * 6.6;
@@ -677,11 +719,8 @@ function chartFocus(f) {
   if (focused.matches(".overlay, .nimbus-lane .hit")) {
     return focused;
   }
-  // in the pinned Nimbus list, which the redraw closes: back to its tick
-  // (the lane keeps the tick's data-key)
-  return focused.closest(".nimbus-list")
-    ? f.plot.querySelector(".nimbus-lane .hit")
-    : null;
+  // The list closes on redraw. Restore its lane using the saved tick key.
+  return f.nimbusList?.box.contains(focused) ? f.nimbusList.owner : null;
 }
 
 /** Restore the same control, or the reader if the lane vanished. */
@@ -988,8 +1027,6 @@ const nimbusItems = groups =>
   groups.flatMap(g => g.items.map(it => ({ ...it, day: g.day })));
 
 const TICK_MERGE_PX = 4; // closer ticks share one pointer target
-const NIMBUS_LIST_ID = "nimbus-list";
-let nimbusLists = 0; // one list per chart, each with its own title id
 
 /** Ticks (sorted by px) closer than TICK_MERGE_PX share one pointer target
  * listing all their items: positions are whole pixels, so two events
@@ -1034,52 +1071,51 @@ function nimbusList(f) {
   if (f.nimbusList) {
     return f.nimbusList;
   }
-  const id = `${NIMBUS_LIST_ID}-${++nimbusLists}-title`;
-  // focusable, so a click on its padding keeps the focus inside
   const box = el("div", {
     class: "nimbus-list",
     role: "dialog",
-    "aria-labelledby": id,
     tabindex: -1,
     hidden: true,
   });
   f.plot.append(box);
-  const state = { box, owner: null, onClose: null };
+  const state = { box, owner: null, index: -1 };
   const outside = e => {
     if (!box.contains(e.target) && !state.owner?.contains(e.target)) {
       state.close();
     }
   };
   state.close = ({ refocus = false } = {}) => {
-    if (box.hidden) {
+    const owner = state.owner;
+    if (!owner) {
       return;
     }
+    state.owner = null;
+    state.index = -1;
     box.hidden = true;
     box.replaceChildren();
     document.removeEventListener("pointerdown", outside, true);
-    const onClose = state.onClose;
-    state.onClose = null;
-    onClose?.(refocus);
+    if (refocus && owner.isConnected) {
+      owner.focus({ preventScroll: true });
+    }
   };
-  state.open = ({ title, items, x, y, opts, owner, onClose, focus }) => {
+  state.open = (owner, index, tick, y, opts, focus) => {
     state.close();
     state.owner = owner;
-    state.onClose = onClose;
+    state.index = index;
+    const title = `Nimbus · ${tick.title}`;
+    box.setAttribute("aria-label", title);
     box.replaceChildren(
       el(
         "div",
         { class: "nimbus-list-head" },
-        el("span", { id, class: "tt-title" }, `Nimbus · ${title}`),
-        el(
-          "button",
-          { type: "button", class: "chart-btn", "aria-label": "Close" },
-          "Close"
-        )
+        el("span", { class: "tt-title" }, title),
+        el("button", { type: "button", class: "chart-btn" }, "Close")
       ),
-      nimbusCell(items, opts)
+      nimbusCell(tick.items, opts)
     );
     box.hidden = false;
     const w = box.offsetWidth;
+    const x = tick.px;
     const left = x + w + 8 > f.plot.clientWidth ? x - w : x - 8;
     box.style.left = `${Math.max(0, left)}px`;
     box.style.top = `${y}px`;
@@ -1123,8 +1159,6 @@ function drawNimbusLane(
   ticks,
   { local = false, ruled = false, withDay = false, focusKey = null } = {}
 ) {
-  const list = nimbusList(f);
-  list.close(); // a redraw moves the ticks
   if (!ticks.length) {
     return;
   }
@@ -1165,7 +1199,7 @@ function drawNimbusLane(
   const kept = ticks.findIndex(
     t => t.key === focusKey || t.keys?.includes(focusKey)
   );
-  const initial = kept >= 0 ? kept : last;
+  let selected = kept >= 0 ? kept : last;
   const optsOf = t => ({ local, withDay: withDay || !!t.withDay });
   const describe = t =>
     `${t.title}: ${t.items
@@ -1182,8 +1216,9 @@ function drawNimbusLane(
     "aria-orientation": "horizontal",
     "aria-valuemin": 0,
     "aria-valuemax": last,
-    "aria-valuenow": last,
-    "aria-valuetext": describe(ticks[last]),
+    "aria-valuenow": selected,
+    "aria-valuetext": describe(ticks[selected]),
+    "data-key": ticks[selected].key,
     "aria-label":
       "Nimbus changes: arrow keys move between the days with changes, Enter opens the change in Experimenter or lists every change of a day with several, Escape closes; the table view links every change",
   });
@@ -1191,7 +1226,6 @@ function drawNimbusLane(
   root.append(hover, g);
 
   let current = -1;
-  let pinned = -1; // the tick whose items the list shows
   // the pointer snaps to the nearest event, which selects its tick
   const targets = ticks.flatMap((t, i) => t.pxs.map(tx => [tx, i]));
   const targetPxs = targets.map(([tx]) => tx);
@@ -1215,6 +1249,7 @@ function drawNimbusLane(
       return;
     }
     const t = ticks[i];
+    selected = i;
     hit.setAttribute("data-key", t.key);
     hit.setAttribute("aria-valuenow", i);
     hit.setAttribute("aria-valuetext", describe(t));
@@ -1223,8 +1258,8 @@ function drawNimbusLane(
     }
     hover.replaceChildren(...t.pxs.map(rule));
     hit.classList.toggle("has-link", t.items.length > 1 || !!t.items[0]?.url);
-    if (pinned >= 0) {
-      return; // the list shows this tick's items, or closes below
+    if (f.nimbusList?.owner) {
+      return;
     }
     showTip(
       f,
@@ -1251,64 +1286,54 @@ function drawNimbusLane(
       return;
     }
     hideTip(f);
-    pinned = i;
-    list.open({
-      title: t.title,
-      items: t.items,
-      x: t.px,
-      y: y0 + LANE_H + 6,
-      opts: optsOf(t),
-      owner: hit,
-      focus: keyboard,
-      onClose: refocus => {
-        pinned = -1;
-        if (refocus && hit.isConnected) {
-          hit.focus({ preventScroll: true });
-        }
-      },
-    });
+    nimbusList(f).open(hit, i, t, y0 + LANE_H + 6, optsOf(t), keyboard);
+    select(i);
   };
   hit.addEventListener("pointermove", e => {
     const i = nearest(e);
-    if (pinned >= 0 && i >= 0 && i !== pinned) {
-      list.close();
+    const list = f.nimbusList;
+    if (list?.owner && i >= 0 && i !== list.index) {
+      list.close({ refocus: list.box.contains(document.activeElement) });
     }
     select(i);
   });
   hit.addEventListener("pointerleave", () => select(-1));
   hit.addEventListener("click", e => {
     const i = nearest(e);
-    if (i >= 0 && i === pinned) {
-      list.close();
+    if (i >= 0 && i === f.nimbusList?.index) {
+      f.nimbusList.close();
       return;
     }
     open(i);
   });
-  hit.addEventListener("focus", () => select(current >= 0 ? current : initial));
+  hit.addEventListener("focus", () => select(selected));
   hit.addEventListener("blur", e => {
-    if (!list.box.contains(e.relatedTarget)) {
+    const list = f.nimbusList;
+    if (list && !list.box.contains(e.relatedTarget)) {
       list.close();
     }
     select(-1);
   });
   hit.addEventListener("keydown", e => {
-    const cur = current >= 0 ? current : initial;
     if (e.key === "Escape") {
-      list.close();
+      f.nimbusList?.close();
       select(-1);
       return;
     }
     if (e.key === "Enter") {
       e.preventDefault();
-      open(cur, { keyboard: true });
+      open(selected, { keyboard: true });
       return;
     }
-    const to = { ArrowLeft: cur - 1, ArrowRight: cur + 1, Home: 0, End: last }[
-      e.key
-    ];
+    const to = {
+      ArrowLeft: selected - 1,
+      ArrowRight: selected + 1,
+      Home: 0,
+      End: last,
+    }[e.key];
     if (to != null) {
       e.preventDefault();
-      list.close();
+      f.nimbusList?.close();
       select(clamp(to, 0, last));
     }
   });
@@ -1319,7 +1344,10 @@ function drawNimbusLane(
  * spec: { dates[], granularity, observed[], expected[], lo3[], hi3[], lo5[],
  *   hi5[], z[], partial[], future[], projected[], severity[],
  *   releases[{ date, version, upcoming }], events[], nimbus[], height, label,
- *   ariaLabel }
+ *   ariaLabel, pings[], pingsExact[], pingsBelow[], pingsClients[],
+ *   pingsMajor[], pingsDays[], pingsForecast[] }: pings null for no crash
+ *   pings line
+
  */
 const SLICED = [
   "dates",
@@ -1334,6 +1362,13 @@ const SLICED = [
   "future",
   "projected",
   "severity",
+  "pings",
+  "pingsExact",
+  "pingsBelow",
+  "pingsClients",
+  "pingsMajor",
+  "pingsDays",
+  "pingsForecast",
 ];
 
 function sliceSpec(spec, a, b) {
@@ -1442,6 +1477,19 @@ export function lineChart(container, spec) {
         color: "var(--forecast-key)",
         kind: "rect",
       },
+      {
+        key: "pings",
+        label: "Crash pings (right axis)",
+        color: "var(--pings)",
+        hidden: true,
+      },
+      {
+        key: "pingsForecast",
+        label: "Crash pings forecast",
+        color: "var(--pings)",
+        kind: "dash",
+        hidden: true,
+      },
     ],
     buttons: [
       {
@@ -1485,7 +1533,10 @@ export function lineChart(container, spec) {
     const xs = s.dates.map(parseDay);
     const eventMap = bucketEvents(s.events, xs, weekly);
     const nimbusMap = bucketEvents(s.nimbus, xs, weekly);
-    const nimbusAt = i => nimbusItems(nimbusMap.get(i) || []);
+    for (const [i, groups] of nimbusMap) {
+      nimbusMap.set(i, nimbusItems(groups));
+    }
+    const nimbusAt = i => nimbusMap.get(i) || [];
 
     // y domain; above the linear scale's clip, points become arrows so one
     // huge day cannot flatten the rest
@@ -1524,14 +1575,43 @@ export function lineChart(container, spec) {
       ? logTicks(yMin, yMax)
       : linearTicks(0, yMax, Math.max(3, Math.floor((height - 46) / 44)));
     const left = axisWidth(yTicks);
-    const right = width - 16;
+
+    // crash pings on a right axis of their own: they count every crash of
+    // one major version, reports only the submitted ones
+    const forecastValues = s.pings
+      ? (s.pingsForecast || []).filter(v => v != null)
+      : [];
+    const pingValues = [
+      ...(s.pings || []).filter(v => v != null),
+      ...forecastValues,
+    ];
+    const hasPings = pingValues.length > 0;
+    f.legend.pings.hidden = !hasPings;
+    f.legend.pingsForecast.hidden = !forecastValues.length;
+    let pMin = 0;
+    let pMax = 1;
+    let pTicks = [];
+    if (hasPings) {
+      if (state.log) {
+        const pos = pingValues.filter(v => v > 0);
+        pMin = 10 ** Math.floor(Math.log10(Math.max(0.5, Math.min(...pos, 1))));
+        pMax = Math.max(...pos, pMin * 10) * 1.3;
+      } else {
+        pMax = 1.1 * Math.max(1, ...pingValues);
+      }
+      pTicks = state.log
+        ? logTicks(pMin, pMax)
+        : linearTicks(0, pMax, Math.max(3, Math.floor((height - 46) / 44)));
+    }
+    const pWidth = hasPings
+      ? 6 + Math.max(...pTicks.map(t => fmtAxisCompact(t).length)) * 6.6
+      : 0;
+    const right = width - 16 - pWidth;
     const x = makeX(xs[0], xs[n - 1], left + 6, right - 6);
     const pxs = xs.map(x);
 
     function bucketTitle(i) {
-      const title = weekly
-        ? `Week of ${fmtDate(xs[i], true)}`
-        : fmtDateLong(xs[i]);
+      const title = dateBucketTitle(xs[i], weekly);
       return s.future?.[i] ? `${title} · forecast` : title;
     }
 
@@ -1556,33 +1636,39 @@ export function lineChart(container, spec) {
     const y = makeY(yMin, yMax, box.top, box.bottom, state.log);
     const yc = v => Math.max(box.top, y(v));
     const point = (v, i) => (v == null ? null : { x: pxs[i], y: yc(v) });
+    const yP = makeY(pMin, pMax, box.top, box.bottom, state.log);
+    const ypc = v => yP(Math.max(v, pMin));
 
     // a group, not an image: it contains the keyboard-operable chart reader
+    const label = s.ariaLabel || "Daily crashes against the expected band";
     const root = svg("svg", {
       width,
       height: svgHeight,
       role: "group",
-      "aria-label": s.ariaLabel || "Daily crashes against the expected band",
+      "aria-label": hasPings
+        ? `${label}, crash pings on the right axis`
+        : label,
     });
     yAxis(root, yTicks, y, box.left, box.right, fmtInt);
-    root.append(
-      svg("line", {
-        class: "baseline",
-        x1: box.left,
-        x2: box.right,
-        y1: box.bottom,
-        y2: box.bottom,
-      })
-    );
-    for (const t of dateTicks(xs, box.right - box.left)) {
-      const tx = x(t.ms);
-      if (tx >= box.left && tx <= box.right) {
+    dateAxis(root, box, xs, x);
+    if (hasPings) {
+      // no gridlines: the left axis owns the grid
+      root.append(
+        svg("line", {
+          class: "pings-axis",
+          x1: box.right + 0.5,
+          x2: box.right + 0.5,
+          y1: box.top,
+          y2: box.bottom,
+        })
+      );
+      for (const t of pTicks) {
         root.append(
           svg("text", {
-            x: tx,
-            y: box.bottom + 16,
-            "text-anchor": "middle",
-            text: t.label,
+            x: box.right + 6,
+            y: yP(t) + 3.5,
+            "text-anchor": "start",
+            text: fmtAxisCompact(t),
           })
         );
       }
@@ -1653,6 +1739,53 @@ export function lineChart(container, spec) {
         })),
       { withDay: weekly, focusKey: focused?.getAttribute("data-key") }
     );
+    const shortWeek = i => weekly && (at(s.pingsDays, i) || 7) < 7;
+    if (hasPings) {
+      root.append(
+        svg("path", {
+          class: "series-pings",
+          d: pathFrom(
+            s.pings.map((v, i) => (v == null ? null : { x: pxs[i], y: ypc(v) }))
+          ),
+        })
+      );
+      // the forecast starts from the last processed bucket before it
+      const first = (s.pingsForecast || []).findIndex(v => v != null);
+      if (first >= 0) {
+        let from = first - 1;
+        while (from >= 0 && at(s.pings, from) == null) {
+          from--;
+        }
+        const pts = (s.pingsForecast || []).map((v, i) =>
+          v == null ? null : { x: pxs[i], y: ypc(v) }
+        );
+        if (from >= 0) {
+          pts[from] = { x: pxs[from], y: ypc(s.pings[from]) };
+        }
+        root.append(
+          svg("path", {
+            class: "series-pings forecast",
+            d: pathFrom(pts.slice(Math.max(0, from))),
+          })
+        );
+      }
+      // a lone point has no segment to show it; a week the ingest did not
+      // cover in full is hollow
+      for (let i = 0; i < n; i++) {
+        const v = at(s.pings, i);
+        const lone = at(s.pings, i - 1) == null && at(s.pings, i + 1) == null;
+        if (v != null && (lone || shortWeek(i))) {
+          root.append(
+            svg("circle", {
+              class: shortWeek(i) ? "hollow pings-hollow" : "pings-dot",
+              cx: pxs[i],
+              cy: ypc(v),
+              r: 4,
+            })
+          );
+        }
+      }
+    }
     root.append(
       svg("path", {
         class: "series-observed",
@@ -1730,6 +1863,56 @@ export function lineChart(container, spec) {
     }
     drawClips(root, box, clips);
 
+    function pingCount(i) {
+      return fmtPings(at(s.pings, i), {
+        exact: !!at(s.pingsExact, i),
+        below: at(s.pingsBelow, i),
+      });
+    }
+    const pingForecast = i => (s.pings ? at(s.pingsForecast, i) : null);
+    function pingRows(i) {
+      if (!hasPings) {
+        return [];
+      }
+      const rows = [];
+      if (at(s.pings, i) != null || at(s.pingsBelow, i) != null) {
+        const major = at(s.pingsMajor, i);
+        const days = shortWeek(i) ? `, ${s.pingsDays[i]} of 7 days` : "";
+        rows.push({
+          value: pingCount(i),
+          label: `crash pings${major ? ` (Firefox ${major}${days})` : ""}`,
+          color: "var(--pings)",
+        });
+        if (at(s.pingsClients, i) != null && at(s.pings, i) != null) {
+          rows.push({
+            value: fmtInt(s.pingsClients[i]),
+            label: "ping clients",
+          });
+        }
+      }
+      if (pingForecast(i) != null) {
+        rows.push({
+          value: fmtPings(pingForecast(i)),
+          label: rows.length
+            ? "crash pings, week forecast"
+            : "crash pings (forecast)",
+          color: "var(--pings)",
+          kind: "dash",
+        });
+      }
+      return rows;
+    }
+
+    function pingCell(i) {
+      const forecast = pingForecast(i);
+      if (at(s.pings, i) == null && at(s.pingsBelow, i) == null) {
+        return forecast == null ? "—" : `${fmtPings(forecast)} (forecast)`;
+      }
+      const days = shortWeek(i) ? ` (${s.pingsDays[i]} of 7 days)` : "";
+      const more = forecast == null ? "" : ` → ${fmtPings(forecast)}`;
+      return pingCount(i) + days + more;
+    }
+
     function tipRows(i) {
       const partial = !!s.partial?.[i];
       const future = !!s.future?.[i];
@@ -1781,6 +1964,7 @@ export function lineChart(container, spec) {
         });
       }
       rows.push(
+        ...pingRows(i),
         ...eventRows(eventMap.get(i) || [], weekly),
         ...nimbusRows(nimbusAt(i), { max: NIMBUS_DAY_ITEMS, withDay: weekly })
       );
@@ -1794,9 +1978,25 @@ export function lineChart(container, spec) {
       "stroke-width": 1.5,
       visibility: "hidden",
     });
-    root.append(focus);
+    const pingFocus = svg("circle", {
+      r: 5,
+      fill: "none",
+      stroke: "var(--pings)",
+      "stroke-width": 1.5,
+      visibility: "hidden",
+    });
+    root.append(focus, pingFocus);
     hoverLayer(root, box, pxs, {
       onIndex: i => {
+        const ping = i == null ? null : (at(s.pings, i) ?? pingForecast(i));
+        pingFocus.setAttribute(
+          "visibility",
+          hasPings && ping != null ? "visible" : "hidden"
+        );
+        if (hasPings && ping != null) {
+          pingFocus.setAttribute("cx", pxs[i]);
+          pingFocus.setAttribute("cy", ypc(ping));
+        }
         if (i == null) {
           hideTip(f);
           focus.setAttribute("visibility", "hidden");
@@ -1848,6 +2048,7 @@ export function lineChart(container, spec) {
         "±5 band",
         "z",
         "Severity",
+        ...(hasPings ? ["Crash pings", "Ping clients", "Ping version"] : []),
         "Platform events",
         "Nimbus",
       ],
@@ -1866,6 +2067,13 @@ export function lineChart(container, spec) {
             range(s.lo5, s.hi5, i),
             fmtZ(at(s.z, i)),
             s.severity?.[i] || "ok",
+            ...(hasPings
+              ? [
+                  pingCell(i),
+                  at(s.pings, i) == null ? "—" : fmtInt(at(s.pingsClients, i)),
+                  at(s.pingsMajor, i) == null ? "—" : String(s.pingsMajor[i]),
+                ]
+              : []),
             eventText(eventMap.get(i) || []) || "—",
             nimbusCell(nimbusAt(i), { withDay: weekly }),
           ];
@@ -1902,243 +2110,6 @@ export function fmtPings(crashes, { exact = false, below = null } = {}) {
   }
   return exact ? fmtInt(crashes) : `≈${fmtCompact(crashes)}`;
 }
-
-/**
- * Crash pings per day or week, on their own axis: they count every crash
- * of one major version, reports only the submitted ones, so the two are
- * not drawn on one scale.  spec: { dates, granularity, crashes, sampled,
- * clients, exact, major, below, days, reports, reportsLabel, releases,
- * height, ariaLabel, emptyMessage }.
- */
-export function pingsChart(container, spec) {
-  const state = { spec, log: false };
-  const f = frame(container, {
-    legend: [
-      { label: "Crash pings", color: "var(--ink)" },
-      { label: "Version", color: "var(--axis)", kind: "rule" },
-    ],
-    buttons: [
-      {
-        key: "log",
-        label: "Log scale",
-        onToggle: on => {
-          state.log = on;
-          render();
-        },
-      },
-      { key: "table", label: "Table", onToggle: on => f.showTable(on) },
-    ],
-  });
-
-  function render() {
-    const focused = chartFocus(f);
-    const s = state.spec;
-    const width = f.container.clientWidth;
-    if (width < 40) {
-      return;
-    }
-    const n = s.dates?.length || 0;
-    const values = (s.crashes || []).filter(v => v != null);
-    if (!n || !values.length) {
-      f.show(s.emptyMessage || "No crash pings for this range");
-      f.setTable("Crash pings, table view", [], () => []);
-      return;
-    }
-    const height = s.height || 260;
-    const weekly = s.granularity === "week";
-    const xs = s.dates.map(parseDay);
-    let yMin = 0;
-    let yMax;
-    if (state.log) {
-      const pos = values.filter(v => v > 0);
-      yMin = 10 ** Math.floor(Math.log10(Math.max(0.5, Math.min(...pos, 1))));
-      yMax = Math.max(...pos, yMin * 10) * 1.3;
-    } else {
-      yMax = 1.1 * Math.max(1, ...values);
-    }
-    const yTicks = state.log
-      ? logTicks(yMin, yMax)
-      : linearTicks(0, yMax, Math.max(3, Math.floor((height - 46) / 44)));
-    const left = axisWidth(yTicks);
-    const right = width - 16;
-    const x = makeX(xs[0], xs[n - 1], left + 6, right - 6);
-    const pxs = xs.map(x);
-    const box = { left, right, top: 22, bottom: height - 24 };
-    const y = makeY(yMin, yMax, box.top, box.bottom, state.log);
-    const yc = v => Math.max(box.top, y(Math.max(v, yMin)));
-    const root = svg("svg", {
-      width,
-      height,
-      role: "group",
-      "aria-label": s.ariaLabel || "Crash pings",
-    });
-    yAxis(root, yTicks, y, box.left, box.right, fmtInt);
-    root.append(
-      svg("line", {
-        class: "baseline",
-        x1: box.left,
-        x2: box.right,
-        y1: box.bottom,
-        y2: box.bottom,
-      })
-    );
-    for (const t of dateTicks(xs, box.right - box.left)) {
-      const tx = x(t.ms);
-      if (tx >= box.left && tx <= box.right) {
-        root.append(
-          svg("text", {
-            x: tx,
-            y: box.bottom + 16,
-            "text-anchor": "middle",
-            text: t.label,
-          })
-        );
-      }
-    }
-    drawRules(root, box, s.releases, xs, x, weekly);
-    const point = (v, i) => (v == null ? null : { x: pxs[i], y: yc(v) });
-    root.append(
-      svg("path", {
-        class: "series-observed",
-        d: pathFrom(s.crashes.map(point)),
-      })
-    );
-    // a lone point has no segment to show it; a week the ingest did not
-    // cover in full is hollow
-    for (let i = 0; i < n; i++) {
-      const v = at(s.crashes, i);
-      if (v == null) {
-        continue;
-      }
-      const lone = at(s.crashes, i - 1) == null && at(s.crashes, i + 1) == null;
-      const short = weekly && (at(s.days, i) || 7) < 7;
-      if (lone || short) {
-        root.append(
-          svg("circle", {
-            class: short ? "hollow" : null,
-            cx: pxs[i],
-            cy: yc(v),
-            r: 4,
-            fill: short ? null : "var(--ink)",
-            stroke: "var(--ink)",
-          })
-        );
-      }
-    }
-
-    function bucketTitle(i) {
-      return weekly ? `Week of ${fmtDate(xs[i], true)}` : fmtDateLong(xs[i]);
-    }
-    function tipRows(i) {
-      const v = at(s.crashes, i);
-      if (v == null && at(s.below, i) == null) {
-        return [{ value: "—", label: "no crash pings processed" }];
-      }
-      const exact = !!at(s.exact, i);
-      const rows = [
-        {
-          value: fmtPings(v, { exact, below: at(s.below, i) }),
-          label: exact ? "crash pings" : "crash pings (estimated)",
-          color: "var(--ink)",
-        },
-      ];
-      if (at(s.sampled, i) != null) {
-        rows.push({
-          value: fmtInt(s.sampled[i]),
-          label: exact ? "pings processed" : "pings sampled",
-        });
-      }
-      if (at(s.clients, i) != null) {
-        rows.push({ value: fmtInt(s.clients[i]), label: "clients" });
-      }
-      if (at(s.reports, i) != null) {
-        rows.push({
-          value: fmtInt(s.reports[i]),
-          label: s.reportsLabel || "crash reports",
-        });
-      }
-      if (at(s.major, i) != null) {
-        rows.push({ value: String(s.major[i]), label: "version sampled" });
-      }
-      if (weekly && (at(s.days, i) || 7) < 7) {
-        rows.push({ value: `${s.days[i]} of 7`, label: "days processed" });
-      }
-      return rows;
-    }
-    const focus = svg("circle", {
-      r: 5,
-      fill: "none",
-      stroke: "var(--ink)",
-      "stroke-width": 1.5,
-      visibility: "hidden",
-    });
-    root.append(focus);
-    hoverLayer(root, box, pxs, {
-      onIndex: i => {
-        if (i == null) {
-          hideTip(f);
-          focus.setAttribute("visibility", "hidden");
-          return;
-        }
-        const v = at(s.crashes, i);
-        focus.setAttribute("visibility", v == null ? "hidden" : "visible");
-        if (v != null) {
-          focus.setAttribute("cx", pxs[i]);
-          focus.setAttribute("cy", yc(v));
-        }
-        showTip(
-          f,
-          pxs[i],
-          v == null ? (box.top + box.bottom) / 2 : yc(v),
-          bucketTitle(i),
-          tipRows(i)
-        );
-      },
-      describe: i =>
-        `${bucketTitle(i)}: ${tipRows(i)
-          .map(r => `${r.label} ${r.value}`)
-          .join(", ")}`,
-    });
-    f.show(root);
-    restoreFocus(root, focused);
-    f.setTable(
-      "Crash pings, table view",
-      [
-        weekly ? "Week" : "Day",
-        "Crash pings",
-        "Sampled",
-        "Clients",
-        s.reportsLabel ? capitalize(s.reportsLabel) : "Crash reports",
-        "Version",
-      ],
-      () =>
-        xs.map((_, i) => [
-          bucketTitle(i) +
-            (weekly && (at(s.days, i) || 7) < 7 ? ` (${s.days[i]} days)` : ""),
-          fmtPings(at(s.crashes, i), {
-            exact: !!at(s.exact, i),
-            below: at(s.below, i),
-          }),
-          fmtInt(at(s.sampled, i)),
-          fmtInt(at(s.clients, i)),
-          fmtInt(at(s.reports, i)),
-          at(s.major, i) != null ? String(s.major[i]) : "—",
-        ])
-    );
-  }
-
-  f.observe(render);
-  render();
-  return {
-    update(next) {
-      state.spec = { ...state.spec, ...next };
-      render();
-    },
-    destroy: f.destroy,
-  };
-}
-
-const capitalize = t => t.charAt(0).toUpperCase() + t.slice(1);
 
 // -------------------------------------------------------- time zone preference
 // Hour buckets are Socorro's UTC hours; intraday charts can label them in the
@@ -2451,6 +2422,7 @@ export function barChart(container, spec) {
 
     // Group events by UTC minute to keep tick keys stable across resizes.
     const nimbusTicks = new Map();
+    const nimbusHours = new Map();
     for (const t of nimbusTimed) {
       const key = t.it.at.slice(0, 16);
       if (!nimbusTicks.has(key)) {
@@ -2462,6 +2434,11 @@ export function barChart(container, spec) {
         });
       }
       nimbusTicks.get(key).items.push(t.it);
+      const hour = Math.floor(t.hour);
+      if (!nimbusHours.has(hour)) {
+        nimbusHours.set(hour, []);
+      }
+      nimbusHours.get(hour).push(t.it);
     }
     drawNimbusLane(
       root,
@@ -2471,8 +2448,7 @@ export function barChart(container, spec) {
       [...nimbusTicks.values()].sort((a, b) => a.px - b.px),
       { local, ruled: true, focusKey: focused?.getAttribute("data-key") }
     );
-    const nimbusIn = h =>
-      nimbusTimed.filter(t => Math.floor(t.hour) === h).map(t => t.it);
+    const nimbusIn = h => nimbusHours.get(h) || [];
 
     const todayLabel = i => {
       if (at(s.today, i) == null) {

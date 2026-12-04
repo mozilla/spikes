@@ -136,27 +136,16 @@ def run(now=None, budget=None, max_seconds=None):
         except Exception as ex:  # keep the run alive
             db.session.rollback()
             logger.exception('Dashboard: bug look-up failed: %s', ex)
-        try:
-            refreshed = events.maybe_refresh(now)
-            if refreshed is not None:
-                info['events'] = refreshed
-        except Exception as ex:  # the charts work without badges
-            db.session.rollback()
-            logger.exception('Dashboard: events refresh failed: %s', ex)
-        try:
-            polled = nimbus.poll(now)
-            if polled is not None:
-                info['nimbus'] = polled
-        except Exception as ex:  # the charts work without the Nimbus lane
-            db.session.rollback()
-            logger.exception('Dashboard: Nimbus poll failed: %s', ex)
-        try:
-            read = pings.maybe_refresh(now)
-            if read is not None:
-                info['pings'] = read
-        except Exception as ex:  # the dashboard works without crash pings
-            db.session.rollback()
-            logger.exception('Dashboard: crash pings failed: %s', ex)
+        for name, refresh in (('events', events.maybe_refresh),
+                              ('nimbus', nimbus.poll),
+                              ('pings', pings.maybe_refresh)):
+            try:
+                result = refresh(now)
+                if result is not None:
+                    info[name] = result
+            except Exception:
+                db.session.rollback()
+                logger.exception('Dashboard: %s refresh failed', name)
         run_row.pruned = maybe_prune(today, now)
         run_row.status = 'ok' if not fetcher.failures and \
             'errors' not in info else 'partial'

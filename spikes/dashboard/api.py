@@ -1065,7 +1065,15 @@ def hourly_block(product, channel, series_id, today, expected_today,
 # Crash pings (pings.py)
 # --------------------------------------------------------------------------
 
-PING_RECENT_DAYS = 7
+def ping_value(day, counts):
+    """Counts for a channel or signature on a processed day."""
+    if counts is not None:
+        return {'crashes': counts.crashes, 'sampled': counts.sampled,
+                'clients': counts.clients, 'exact': bool(counts.exact),
+                'major': day.major, 'below': None}
+    cut = day.cutoff or None
+    return {'crashes': None if cut else 0.0, 'sampled': 0, 'clients': 0,
+            'exact': not cut, 'major': day.major, 'below': num(cut, 1)}
 
 
 def ping_values(product, channel, signature, since, until):
@@ -1078,60 +1086,89 @@ def ping_values(product, channel, signature, since, until):
     days = {d: r for d, r in models.load_ping_days(product, real, since,
                                                    until).items()
             if r.crashes is not None}
+    if signature is None:
+        return {d: ping_value(r, r) for d, r in days.items()}
     if not days:
         return {}
-    if signature is None:
-        return {d: {'crashes': r.crashes, 'sampled': r.sampled,
-                    'clients': r.clients, 'exact': bool(r.exact),
-                    'major': r.major, 'below': None}
-                for d, r in days.items()}
-    sid = pings.ping_series_ids(product, channel, [signature]).get(
+    sid = models.series_ids(product, real, [signature], create=False).get(
         signature)
     own = models.load_ping_daily([sid], since, until).get(sid, {}) \
         if sid is not None else {}
-    out = {}
-    for d, day_row in days.items():
-        r = own.get(d)
-        if r is not None:
-            out[d] = {'crashes': r.crashes, 'sampled': r.sampled,
-                      'clients': r.clients, 'exact': bool(r.exact),
-                      'major': day_row.major, 'below': None}
-        else:
-            cut = day_row.cutoff or None
-            out[d] = {'crashes': None if cut else 0.0, 'sampled': 0,
-                      'clients': 0, 'exact': not cut, 'major': day_row.major,
-                      'below': num(cut, 1)}
-    return out
+    return {d: ping_value(r, own.get(d)) for d, r in days.items()}
 
 
 def ping_json(v):
-    return {'crashes': num(v['crashes'], 1), 'sampled': v['sampled'],
-            'clients': v['clients'], 'exact': v['exact'],
-            'major': v['major'], 'below': v['below']}
+    return dict(v, crashes=num(v['crashes'], 1))
 
 
-def pings_daily(product, channel, signature, block, today):
-    """Crash pings aligned with a daily block's buckets (see API.md), or
-    None when the channel has none.  A week sums its processed days;
-    ``days`` says how many there were."""
-    if not pings.supported(product, channel):
+def pings_fit(product, channel, signature, today, prior=None):
+    """Seasonal fit of the crash pings (the channel total, or *signature*)
+    over ``history_days``, and the last processed day (None: none yet).
+
+    The ingest samples one major per channel and moves every channel to
+    the next one a day or two after a release, so the pings follow the
+    days since that switch (:func:`pings.cycles`) whatever the view's
+    scope.  Days not processed, and a signature's days below the cut, are
+    unknown."""
+    start = today - datetime.timedelta(days=config.get('history_days', 180))
+    yesterday = today - datetime.timedelta(days=1)
+    values = ping_values(product, channel, signature, start, yesterday)
+    if not values:
+        return None, None
+    last = max(values)
+    dates = [start + datetime.timedelta(days=i)
+             for i in range((last - start).days + 1)]
+    y = [np.nan if values.get(d, {}).get('crashes') is None
+         else values[d]['crashes'] for d in dates]
+    fit = seasonal.fit(
+        dates, y, level_window=config.get('level_window', 14), prior=prior,
+        own_min=config.get('own_factors_min_crashes', 10),
+        trend_min_level=config.get('trend_min_level', 50),
+        components=seasonal.with_cycle_phase(
+            pings.cycles(product, channel, today).phase))
+    return fit, last
+
+
+def ping_forecast(fit, last, day):
+    """Expected crash pings on *day*, a day after *last* (the last
+    processed one), with the reports' damped trend; None when unknown."""
+    if fit is None or not fit.ndays:
         return None
+    value = fit.forecast(day, (day - last).days, FORECAST_DAMPING)
+    return float(value) if value is not None and np.isfinite(value) \
+        else None
+
+
+def pings_daily(product, channel, signature, block, today, horizon=None,
+                prior=None):
+    """Crash pings aligned with a daily block's buckets (see API.md), or
+    None when the channel has none, and the pings fit (a signature's
+    *prior*).  A week sums its processed days; ``days`` says how many
+    there were.  ``forecast`` covers the buckets from the first day the
+    ingest has not processed to *horizon* (or the block's end): the
+    expected pings of those days, plus the processed days of a week."""
+    if not pings.supported(product, channel):
+        return None, None
     dates = [datetime.date.fromisoformat(d) for d in block['start']]
     if not dates:
-        return None
+        return None, None
     weekly = block['granularity'] == 'week'
-    last = dates[-1] + datetime.timedelta(days=6 if weekly else 0)
+    offsets = [datetime.timedelta(days=i) for i in range(7 if weekly else 1)]
+    end = horizon or dates[-1] + offsets[-1]
+    yesterday = today - datetime.timedelta(days=1)
     values = ping_values(product, channel, signature, dates[0],
-                         min(last, today - datetime.timedelta(days=1)))
+                         min(end, yesterday))
+    fit, last = pings_fit(product, channel, signature, today, prior=prior)
     keys = ('crashes', 'sampled', 'clients', 'exact', 'major', 'below',
-            'days')
+            'days', 'forecast')
     out = {k: [] for k in keys}
     for start in dates:
-        span = [start + datetime.timedelta(days=i)
-                for i in range(7 if weekly else 1)]
+        span = [start + offset for offset in offsets
+                if start + offset <= end]
+        out['forecast'].append(bucket_forecast(fit, last, span, values))
         got = [values[d] for d in span if d in values]
         if not got:
-            for k in keys:
+            for k in keys[:-1]:
                 out[k].append(None)
             continue
         known = [v['crashes'] for v in got if v['crashes'] is not None]
@@ -1144,32 +1181,26 @@ def pings_daily(product, channel, signature, block, today):
         below = [v['below'] for v in got if v['below'] is not None]
         out['below'].append(max(below) if below else None)
         out['days'].append(len(got))
-    return out
+    return out, fit
 
 
-def pings_summary(product, channel, series_id, signature, today):
-    """The crash pings of the last processed days next to the crash
-    reports of the same days in this scope (the numbers of the signature
-    panel), or None when the channel has none."""
-    if not pings.supported(product, channel):
+def bucket_forecast(fit, last, span, values):
+    """A bucket's forecast: None unless it has days after *last*."""
+    if last is None or not span or span[-1] <= last:
         return None
-    until = today - datetime.timedelta(days=1)
-    since = until - datetime.timedelta(days=pings.retention_days())
-    values = ping_values(product, channel, signature, since, until)
-    days = sorted(values, reverse=True)[:PING_RECENT_DAYS]
-    if not days:
-        return {'recent': [], 'day': None, 'major': None}
-    reports = models.load_daily([series_id], days[-1], days[0]).get(
-        series_id, {}) if series_id is not None else {}
-    recent = []
-    for d in days:
-        row = ping_json(values[d])
-        row['day'] = day_str(d)
-        crashes = reports.get(d)
-        row['reports'] = int(crashes[0]) if crashes is not None else 0
-        recent.append(row)
-    return {'day': day_str(days[0]), 'major': values[days[0]]['major'],
-            'recent': recent}
+    total = 0.0
+    for d in span:
+        if d <= last:
+            crashes = values.get(d, {}).get('crashes')
+            if crashes is None:  # a processed day without a count
+                return None
+            total += crashes
+            continue
+        value = ping_forecast(fit, last, d)
+        if value is None:
+            return None
+        total += value
+    return num(total, 1)
 
 
 def rows_pings(product, channel, by_series, ids, today):
@@ -1180,26 +1211,20 @@ def rows_pings(product, channel, by_series, ids, today):
     day = pings.latest_day(product, channel, today)
     if day is None:
         return {}
-    names = {sid: by_series[sid]['series'].signature for sid in ids}
     real, scope = config.split_channel(channel)
     if scope == config.SCOPE_ALL:
         own = {sid: sid for sid in ids}
     else:
-        mapped = pings.ping_series_ids(product, channel,
-                                       set(names.values()))
+        names = {sid: by_series[sid]['series'].signature for sid in ids}
+        mapped = models.series_ids(product, real, names.values(), create=False)
         own = {sid: mapped[name] for sid, name in names.items()
                if name in mapped}
     rows = models.load_ping_daily(set(own.values()), day.day, day.day)
-    cut = day.cutoff or None
+    date = day_str(day.day)
     out = {}
     for sid in ids:
-        r = rows.get(own.get(sid), {}).get(day.day)
-        v = {'crashes': r.crashes, 'sampled': r.sampled,
-             'clients': r.clients, 'exact': bool(r.exact),
-             'major': day.major, 'below': None} if r is not None else \
-            {'crashes': None if cut else 0.0, 'sampled': 0, 'clients': 0,
-             'exact': not cut, 'major': day.major, 'below': num(cut, 1)}
-        out[sid] = dict(ping_json(v), day=day_str(day.day))
+        counts = rows.get(own.get(sid), {}).get(day.day)
+        out[sid] = dict(ping_json(ping_value(day, counts)), day=date)
     return out
 
 
@@ -1458,10 +1483,10 @@ def channel_payload(product, channel, today, now, days, granularity):
                              history_days=config.fit_history_days(),
                              horizon=horizon, rules=rules)
     marks = releases(today - datetime.timedelta(days=days), channel, product)
-    daily['pings'] = pings_daily(product, channel, None, daily, today)
+    daily['pings'], _ = pings_daily(product, channel, None, daily, today,
+                                    horizon=horizon)
     s.update({
         'daily': daily,
-        'pings': pings_summary(product, channel, total_id, None, today),
         'model': model_block(fit, today),
         'hourly': hourly_block(product, channel, total_id, today,
                                fit.forecast(today),
@@ -1546,11 +1571,14 @@ def signature_view():
     e_yday = float(fit.expected[-1]) if fit.ndays and \
         np.isfinite(fit.expected[-1]) else fit.forecast(today)
     marks = releases(today - datetime.timedelta(days=days), channel, product)
-    daily['pings'] = pings_daily(product, channel, signature, daily, today)
+    # the signature's pings borrow the channel's pings factors
+    ping_prior, _ = pings_fit(product, channel, None, today) \
+        if pings.supported(product, channel) else (None, None)
+    daily['pings'], _ = pings_daily(product, channel, signature, daily,
+                                    today, horizon=horizon,
+                                    prior=ping_prior)
     return versioned({
         'row': rows[0] if rows else None,
-        'pings': pings_summary(product, channel, series.id, signature,
-                               today),
         'daily': daily, 'model': model_block(fit, today),
         'hourly': hourly_block(product, channel, series.id, today,
                                fit.forecast(today), e_yday,

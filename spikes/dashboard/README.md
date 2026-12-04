@@ -580,14 +580,29 @@ of the view: in the current scope that is the version shown (the
 comparison with the reports is like for like), in the all scope the
 reports also count the older versions, in the strict scope the pings
 count the whole major.  The page has a **Crash pings** toggle in the
-header (remembered in the browser): on, the channel gets a crash pings
-chart under the daily one (its own axis: pings outnumber reports several
-times, and one axis for both would flatten the reports' band), the tables
-a *Pings* column (the latest processed day), and every expanded signature
-its own pings chart.  Whatever the toggle, an expanded signature lists its
-last seven processed days: crash pings (≈ when estimated from the
-sample), pings processed, clients, crash reports in this scope and the
-version sampled.
+header (remembered in the browser).  When it is on:
+
+* the daily crashes chart, of the channel and of every expanded
+  signature, gets a cyan crash pings line on a right axis of its own.
+  Pings outnumber reports several times, so one axis for both would
+  flatten the reports' band.  The two lines are never summed.  The
+  tooltip and the table view add the pings (≈ when estimated from the
+  sample), the clients and the version sampled.  A week the ingest has
+  not covered in full is a hollow point.  A dashed cyan line forecasts the
+  pings from the first day the ingest has not processed (today, or
+  yesterday until the ingest runs, mid-morning UTC) to the end of the
+  reports' forecast.  It is the reports' model fitted on the pings:
+  weekdays, the damped trend, and a version cycle counted from the day the
+  ingest moves to the next major (`pings.cycles`).  That day comes a day or
+  two after the release, on every channel at once.  The calendars do not
+  tell it: on nightly the merge moves the users to the next major days
+  before the ingest follows, and the pings collapse in between.  The next
+  switches are the release calendar plus the median lag seen so far.  A
+  signature's fit borrows the channel's factors, like its reports' fit.
+* the tables get *Pings* and *Clients* columns for the latest processed
+  day: the estimated crash pings, and the distinct clients among the
+  pings processed.  On release those are a sample, so few clients for
+  many pings is a crash loop.
 
 ## Web
 

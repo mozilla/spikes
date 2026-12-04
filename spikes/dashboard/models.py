@@ -789,6 +789,12 @@ def events_version():
     return int(n or 0), latest
 
 
+def save_feed(name, now, ok, items, message=None):
+    upsert(Feed, [{'name': name, 'fetched_at': now, 'ok': ok, 'items': items,
+                   'message': message[:200] if message is not None else None}],
+           ['name'])
+
+
 def load_feeds():
     return {f.name: f for f in db.session.execute(sa.select(Feed)).scalars()}
 
@@ -934,6 +940,14 @@ def load_ping_daily(series_ids, since, until=None):
         for r in db.session.execute(q).scalars():
             res.setdefault(r.series_id, {})[r.day] = r
     return res
+
+
+def delete_ping_daily(product, channel, days):
+    ids = sa.select(Series.id).where(Series.product == product,
+                                    Series.channel == channel)
+    for chunk in _chunks(days):
+        db.session.execute(sa.delete(PingDaily).where(
+            PingDaily.day.in_(chunk), PingDaily.series_id.in_(ids)))
 
 
 def prune_pings(before):

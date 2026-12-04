@@ -257,11 +257,8 @@ def parse_experimenter(payload, today=None):
 def keep_launch_times(rows):
     """Give a date-only launch row the time already stored for it.
 
-    Experimenter has no ``publishedDate`` for some recipes (only a
-    ``startDate``) while Remote Settings had one when it first saw the
-    recipe, and it never sends the launch again: overwriting the stored
-    time with a date would lose it for good (and drop the event from the
-    hourly chart).  Rows are changed in place."""
+    Either feed can supply only a start date. Rows are changed in place
+    so a date-only update cannot remove a launch from the hourly chart."""
     dated = {r['ref']: r for r in rows
              if r['kind'] == 'nimbus-launch' and r.get('at') is None}
     if not dated:
@@ -274,24 +271,20 @@ def keep_launch_times(rows):
             dated[ref].update(at=at, day=at.date())
 
 
-def launch_times(records):
-    """``ref -> publication time`` of the live records that have one."""
-    out = {}
-    for rec in records:
-        slug = rec.get('id')
-        when = _timestamp(rec.get('publishedDate'))
-        if slug and when is not None and not rec.get('deleted'):
-            out[_ref(slug)] = when
-    return out
-
-
-def repair_launch_times(times):
-    """Put the times back on date-only launches.  Returns how many."""
+def repair_launch_times(records):
+    """Restore missing launch times from a snapshot of live recipes."""
+    times = {_ref(r['id']): at for r in records
+             if r.get('id') and not r.get('deleted')
+             and (at := _timestamp(r.get('publishedDate'))) is not None}
     fixed = 0
-    for ref, at in times.items():
-        fixed += db.session.execute(sa.update(models.Event).where(
-            models.Event.kind == 'nimbus-launch', models.Event.ref == ref,
-            models.Event.at.is_(None)).values(at=at, day=at.date())).rowcount
+    for chunk in models._chunks(times):
+        q = sa.select(models.Event).where(
+            models.Event.kind == 'nimbus-launch',
+            models.Event.ref.in_(chunk), models.Event.at.is_(None))
+        for event in db.session.execute(q).scalars():
+            event.at = times[event.ref]
+            event.day = event.at.date()
+            fixed += 1
     return fixed
 
 
@@ -310,26 +303,25 @@ def _get(url, timeout=TIMEOUT):
 def apply_changes(collection, changes, known, now):
     """Apply records oldest first, updating *known* (slug -> NimbusRecipe).
     Return ``(events, states, deleted slugs)``."""
-    events, states, deleted = [], {}, []
+    events, states, deleted = [], {}, set()
     for rec in sorted(changes, key=lambda c: c.get('last_modified') or 0):
         slug, modified = rec.get('id'), rec.get('last_modified')
         if not slug or modified is None:
             continue
         at = _ms(modified)
-        previous = known.get(slug)
         if rec.get('deleted'):
+            previous = known.pop(slug, None)
             if previous is not None:
                 state = {c: getattr(previous, c) for c in (
                     'product', 'channels', 'name', 'is_rollout',
                     'population')}
                 if shown(state):
                     events.append(end(slug, state, at))
-                deleted.append(slug)
-                known.pop(slug)
+                deleted.add(slug)
                 states.pop(slug, None)
             continue
-        if slug in deleted:  # deleted, then published again
-            deleted.remove(slug)
+        deleted.discard(slug)
+        previous = known.get(slug)
         state = snapshot(rec)
         if shown(state):
             if previous is None:
@@ -365,13 +357,12 @@ def poll(now, fetch=None):
         stamps = {c.get('collection'): c.get('last_modified')
                   for c in monitor.get('changes', [])
                   if c.get('bucket') == 'main'}
-        known = models.load_nimbus_recipes()
+        pending = {c: stamps[c] for c in COLLECTIONS if c in stamps
+                   and stamps[c] is not None and _applied.get(c) != stamps[c]}
+        known = models.load_nimbus_recipes() if pending else {}
         changed, rows, states, deleted = [], [], [], []
         full = {}  # collection -> every live record, when read in full
-        for collection in COLLECTIONS:
-            stamp = stamps.get(collection)
-            if stamp is None or _applied.get(collection) == stamp:
-                continue
+        for collection, stamp in pending.items():
             mine = {s: r for s, r in known.items()
                     if r.collection == collection}
             since = max((r.last_modified for r in mine.values()),
@@ -379,50 +370,41 @@ def poll(now, fetch=None):
             if since is not None and since >= stamp:
                 _applied[collection] = stamp
                 continue
-            payload = fetch(changeset_url(collection, stamp, since))
+            changes = fetch(changeset_url(collection, stamp, since)).get(
+                'changes', [])
             if since is None:
-                full[collection] = payload.get('changes', [])
-            e, s, d = apply_changes(collection, payload.get('changes', []),
-                                    mine, now)
+                full[collection] = changes
+            e, s, d = apply_changes(collection, changes, mine, now)
             rows += e
             states += s
             deleted += d
             changed.append((collection, stamp))
-        repaired = None
-        if db.session.get(models.Feed, REPAIR_FEED) is None:
-            # once: every live recipe, for the times erased before
-            # keep_launch_times existed
-            times = {}
+        repair = db.session.get(models.Feed, REPAIR_FEED) is None
+        if repair:
             for collection in COLLECTIONS:
                 stamp = stamps.get(collection)
                 if collection not in full and stamp is not None:
                     full[collection] = fetch(changeset_url(
                         collection, stamp)).get('changes', [])
-                times.update(launch_times(full.get(collection, [])))
-            repaired = len(times)
     except Exception as ex:  # the charts work without the lane
         db.session.rollback()
         logger.warning('Dashboard: Nimbus poll failed: %s', ex)
-        models.upsert(models.Feed, [{'name': FEED, 'fetched_at': now,
-                                     'ok': False, 'items': 0,
-                                     'message': str(ex)[:200]}], ['name'])
+        models.save_feed(FEED, now, False, 0, str(ex))
         db.session.commit()
         return {'ok': False}
     retention = config.get('events_retention_days', 800)
     start = now.date() - datetime.timedelta(days=retention)
     rows = [dict(r, updated_at=now) for r in rows if r['day'] >= start]
+    keep_launch_times(rows)
     models.upsert(models.Event, rows, ['kind', 'ref'])
-    fixed = None
-    if repaired is not None:
-        fixed = repair_launch_times(times)
-        models.upsert(models.Feed, [{'name': REPAIR_FEED, 'fetched_at': now,
-                                     'ok': True, 'items': fixed,
-                                     'message': None}], ['name'])
+    fixed = 0
+    if repair:
+        fixed = repair_launch_times(r for changes in full.values()
+                                    for r in changes)
+        models.save_feed(REPAIR_FEED, now, True, fixed)
     models.upsert(models.NimbusRecipe, states, ['slug'])
     models.delete_nimbus_recipes(deleted)
-    models.upsert(models.Feed, [{'name': FEED, 'fetched_at': now, 'ok': True,
-                                 'items': len(rows), 'message': None}],
-                  ['name'])
+    models.save_feed(FEED, now, True, len(rows))
     db.session.commit()  # Clear previous failures even when nothing changed.
     _applied.update(changed)
     if not changed and not fixed:

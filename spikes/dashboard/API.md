@@ -114,7 +114,7 @@ A `Score` plus:
 (`pings.py`), for the major version the ingest sampled that day:
 
 ```jsonc
-{"day": "2026-09-01",                 // rows and `pings.recent` only
+{"day": "2026-09-01",                 // rows only
  "crashes": 1234.5,                   // estimated crash pings; null when the signature was not among
  "below": null,                       // the day's largest ones: fewer than `below` then
  "sampled": 412,                      // pings processed (all of them when `exact`)
@@ -166,8 +166,11 @@ bug (red), the others in a tooltip.
   "pings": {                          // crash pings per bucket (Ping fields as arrays), null on
     "crashes": [], "below": [], "sampled": [], "clients": [],   // channels without them; null
     "exact": [], "major": [],         // where the ingest has not processed the day (today, future);
-    "days": []                        // a week sums its processed days (`days` of 7), clients null
-  }
+    "days": [],                       // a week sums its processed days (`days` of 7), clients null
+    "forecast": []                    // expected crash pings from the first day the ingest has not
+  }                                   // processed to the end of the forecast, null before; a week
+                                      // adds its processed days.  Own seasonal fit (a signature's
+                                      // borrows the channel's), cycle = days since the ingest's switch
 },
 "hourly": {
   "hours": [0, 1, "...", 23],
@@ -273,17 +276,8 @@ scopes the server collects; the page hides its switch when there is one.
                                       // the forecast (nightly: the merge day, "157 merge"); from
                                       // whattrainisitnow, Thunderbird follows Firefox's dates
   "nimbus": [Nimbus],                 // channel events since today - days
-  "pings": Pings,                     // null on channels without crash pings
   "data_health": {...}
 }
-```
-
-`Pings` puts the last processed days of crash pings next to the crash
-reports of the same days (this scope's series):
-
-```jsonc
-{"day": "2026-09-01", "major": 150,   // the latest processed day (null: none yet)
- "recent": [Ping + {"reports": 85}]}  // up to 7 days, newest first
 ```
 
 `days` in 7..730 (default 90); `granularity` `day` (default) or `week`.
@@ -329,8 +323,7 @@ feeds); the `ETag` only changes when a refresh wrote something.
 
 ```jsonc
 {"row": Row, "daily": {...}, "hourly": {...}, "model": {...}, "releases": [...],
- "nimbus": [Nimbus],                 // the channel's, as in the channel view
- "pings": Pings}                     // the signature's crash pings and reports
+ "nimbus": [Nimbus]}                // the channel's, as in the channel view
 ```
 
 404 when the signature is unknown for that channel.
