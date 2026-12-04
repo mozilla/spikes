@@ -898,7 +898,7 @@ function fmtAt(iso, local = false) {
 /** Up to `max` items, then an overflow count; `detail` adds wrapping rows. */
 function nimbusRows(
   items,
-  { max, detail = false, local = false, withDay = false }
+  { max, detail = false, local = false, withDay = false, more = null }
 ) {
   const rows = items.slice(0, max).flatMap(it => {
     const row = {
@@ -920,7 +920,7 @@ function nimbusRows(
   if (items.length > max) {
     rows.push({
       value: `+${items.length - max} more`,
-      label: "Nimbus changes",
+      label: more ? `Nimbus changes · ${more}` : "Nimbus changes",
       kind: "icon",
       source: "nimbus",
     });
@@ -980,10 +980,124 @@ const onNimbusDay = (s, dayMs) =>
 const nimbusItems = groups =>
   groups.flatMap(g => g.items.map(it => ({ ...it, day: g.day })));
 
+const TICK_MERGE_PX = 4; // closer ticks share one pointer target
+const NIMBUS_LIST_ID = "nimbus-list";
+
+/** Ticks (sorted by px) closer than TICK_MERGE_PX share one pointer target
+ * listing all their items: positions are whole pixels, so two events
+ * minutes apart on the hourly chart, or adjacent days over a long range,
+ * can land on the same pixel, and the pointer could only ever reach the
+ * first.  `pxs` keeps every member's own position: the marks and rules are
+ * drawn there, only the target is shared. */
+function mergeTicks(ticks) {
+  const groups = [];
+  for (const t of ticks) {
+    const g = groups.at(-1);
+    if (g && t.px - g[0].px < TICK_MERGE_PX) {
+      g.push(t);
+    } else {
+      groups.push([t]);
+    }
+  }
+  return groups.map(g => {
+    if (g.length === 1) {
+      return { ...g[0], pxs: [g[0].px] };
+    }
+    const a = g[0];
+    const b = g.at(-1);
+    const items = g.flatMap(t => t.items);
+    return {
+      key: a.key,
+      keys: g.map(t => t.key),
+      px: Math.round((a.px + b.px) / 2),
+      pxs: g.map(t => t.px),
+      title: a.title === b.title ? a.title : `${a.title} – ${b.title}`,
+      items,
+      // items of several days: each one says its day
+      withDay: items.some(it => it.day !== items[0].day),
+    };
+  });
+}
+
+/** The pinned list of a tick's items (click or Enter on a tick with more
+ * than one): every item, each a link, where the tooltip shows six.  One per
+ * chart, closed by Escape, a click elsewhere or another tick. */
+function nimbusList(f) {
+  if (f.nimbusList) {
+    return f.nimbusList;
+  }
+  const box = el("div", {
+    class: "nimbus-list",
+    role: "dialog",
+    hidden: true,
+  });
+  f.plot.append(box);
+  const state = { box, owner: null, onClose: null };
+  const outside = e => {
+    if (!box.contains(e.target) && !state.owner?.contains(e.target)) {
+      state.close();
+    }
+  };
+  state.close = ({ refocus = false } = {}) => {
+    if (box.hidden) {
+      return;
+    }
+    box.hidden = true;
+    box.replaceChildren();
+    document.removeEventListener("pointerdown", outside, true);
+    const onClose = state.onClose;
+    state.onClose = null;
+    onClose?.(refocus);
+  };
+  state.open = ({ title, items, x, y, opts, owner, onClose, focus }) => {
+    state.close();
+    state.owner = owner;
+    state.onClose = onClose;
+    const id = `${NIMBUS_LIST_ID}-title`;
+    box.setAttribute("aria-labelledby", id);
+    box.replaceChildren(
+      el(
+        "div",
+        { class: "nimbus-list-head" },
+        el("span", { id, class: "tt-title" }, `Nimbus · ${title}`),
+        el(
+          "button",
+          { type: "button", class: "chart-btn", "aria-label": "Close" },
+          "Close"
+        )
+      ),
+      nimbusCell(items, opts)
+    );
+    box.hidden = false;
+    const w = box.offsetWidth;
+    const left = x + w + 8 > f.plot.clientWidth ? x - w : x - 8;
+    box.style.left = `${Math.max(0, left)}px`;
+    box.style.top = `${y}px`;
+    document.addEventListener("pointerdown", outside, true);
+    if (focus) {
+      (box.querySelector("a") || box.querySelector("button")).focus();
+    }
+  };
+  box.addEventListener("click", e => {
+    if (e.target.closest("button")) {
+      state.close({ refocus: true });
+    }
+  });
+  box.addEventListener("keydown", e => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      state.close({ refocus: true });
+    }
+  });
+  f.nimbusList = state;
+  return state;
+}
+
 /**
  * ticks: [{ key, px, title, items }]; `key` preserves focus across redraws.
  * One tab stop with arrow/Home/End navigation; click or Enter opens the
- * first item's link. `ruled` draws all rules rather than only the hovered one.
+ * item's link, or lists every item of a tick holding several.  `ruled`
+ * draws all rules rather than only the hovered one.
  */
 function drawNimbusLane(
   root,
@@ -993,9 +1107,12 @@ function drawNimbusLane(
   ticks,
   { local = false, ruled = false, withDay = false, focusKey = null } = {}
 ) {
+  const list = nimbusList(f);
+  list.close(); // a redraw moves the ticks
   if (!ticks.length) {
     return;
   }
+  ticks = mergeTicks(ticks);
   const g = svg("g", { class: "nimbus-lane" });
   // Keep the icon's native tooltip outside the lane's hit area.
   const icon = iconNode("nimbus", LANE_H + 2, box.left - LANE_H - 4, y0 - 1);
@@ -1009,29 +1126,34 @@ function drawNimbusLane(
       y1: box.top,
       y2: box.bottom,
     });
-  const marks = ticks.map(t => {
-    if (ruled) {
-      root.append(rule(t.px));
-    }
-    const m = svg("rect", {
-      class: "nimbus-tick",
-      x: t.px - 1,
-      y: y0,
-      width: 2,
-      height: LANE_H,
-      rx: 1,
-    });
-    g.append(m);
-    return m;
-  });
-  const hover = rule(0);
-  hover.setAttribute("visibility", "hidden");
+  // every event at its own position; a merged tick only shares the target
+  const marks = ticks.map(t =>
+    t.pxs.map(tx => {
+      if (ruled) {
+        root.append(rule(tx));
+      }
+      const m = svg("rect", {
+        class: "nimbus-tick",
+        x: tx - 1,
+        y: y0,
+        width: 2,
+        height: LANE_H,
+        rx: 1,
+      });
+      g.append(m);
+      return m;
+    })
+  );
+  const hover = svg("g", { class: "nimbus-hover" });
   const last = ticks.length - 1;
-  const kept = ticks.findIndex(t => t.key === focusKey);
+  const kept = ticks.findIndex(
+    t => t.key === focusKey || t.keys?.includes(focusKey)
+  );
   const initial = kept >= 0 ? kept : last;
+  const optsOf = t => ({ local, withDay: withDay || !!t.withDay });
   const describe = t =>
     `${t.title}: ${t.items
-      .map(it => `${it.title} · ${nimbusWhat(it, { local, withDay })}`)
+      .map(it => `${it.title} · ${nimbusWhat(it, optsOf(t))}`)
       .join("; ")}`;
   const hit = svg("rect", {
     class: "hit",
@@ -1047,26 +1169,31 @@ function drawNimbusLane(
     "aria-valuenow": last,
     "aria-valuetext": describe(ticks[last]),
     "aria-label":
-      "Nimbus changes: arrow keys move between the days with changes, Enter opens the first one in Experimenter, Escape closes; the table view links every change",
+      "Nimbus changes: arrow keys move between the days with changes, Enter opens the change in Experimenter or lists every change of a day with several, Escape closes; the table view links every change",
   });
   g.append(hit);
   root.append(hover, g);
 
   let current = -1;
-  const pxs = ticks.map(t => t.px);
+  let pinned = -1; // the tick whose items the list shows
+  // the pointer snaps to the nearest event, which selects its tick
+  const targets = ticks.flatMap((t, i) => t.pxs.map(tx => [tx, i]));
+  const targetPxs = targets.map(([tx]) => tx);
   const nearest = e => {
     const x = e.clientX - root.getBoundingClientRect().left;
-    const i = nearestIndex(pxs, x);
-    return Math.abs(pxs[i] - x) <= LANE_SNAP ? i : -1;
+    const j = nearestIndex(targetPxs, x);
+    return Math.abs(targetPxs[j] - x) <= LANE_SNAP ? targets[j][1] : -1;
   };
   const select = i => {
     if (i === current) {
       return;
     }
-    marks[current]?.classList.remove("is-hover");
+    for (const m of marks[current] || []) {
+      m.classList.remove("is-hover");
+    }
     current = i;
     if (i < 0) {
-      hover.setAttribute("visibility", "hidden");
+      hover.replaceChildren();
       hit.classList.remove("has-link");
       hideTip(f);
       return;
@@ -1075,11 +1202,14 @@ function drawNimbusLane(
     hit.setAttribute("data-key", t.key);
     hit.setAttribute("aria-valuenow", i);
     hit.setAttribute("aria-valuetext", describe(t));
-    marks[i].classList.add("is-hover");
-    hover.setAttribute("x1", t.px);
-    hover.setAttribute("x2", t.px);
-    hover.setAttribute("visibility", "visible");
-    hit.classList.toggle("has-link", !!t.items[0]?.url);
+    for (const m of marks[i]) {
+      m.classList.add("is-hover");
+    }
+    hover.replaceChildren(...t.pxs.map(rule));
+    hit.classList.toggle("has-link", t.items.length > 1 || !!t.items[0]?.url);
+    if (pinned >= 0) {
+      return; // the list shows this tick's items, or closes below
+    }
     showTip(
       f,
       t.px,
@@ -1088,31 +1218,68 @@ function drawNimbusLane(
       nimbusRows(t.items, {
         max: NIMBUS_TIP_ITEMS,
         detail: true,
-        local,
-        withDay,
+        more: "click to list all",
+        ...optsOf(t),
       })
     );
   };
-  hit.addEventListener("pointermove", e => select(nearest(e)));
-  hit.addEventListener("pointerleave", () => select(-1));
-  const open = i => {
-    const url = ticks[i]?.items[0]?.url;
-    if (url) {
-      window.open(url, "_blank", "noopener");
+  const open = (i, { keyboard = false } = {}) => {
+    const t = ticks[i];
+    if (!t) {
+      return;
     }
+    if (t.items.length === 1) {
+      if (t.items[0].url) {
+        window.open(t.items[0].url, "_blank", "noopener");
+      }
+      return;
+    }
+    hideTip(f);
+    pinned = i;
+    list.open({
+      title: t.title,
+      items: t.items,
+      x: t.px,
+      y: y0 + LANE_H + 6,
+      opts: optsOf(t),
+      owner: hit,
+      focus: keyboard,
+      onClose: refocus => {
+        pinned = -1;
+        if (refocus && hit.isConnected) {
+          hit.focus({ preventScroll: true });
+        }
+      },
+    });
   };
-  hit.addEventListener("click", e => open(nearest(e)));
+  hit.addEventListener("pointermove", e => {
+    const i = nearest(e);
+    if (pinned >= 0 && i >= 0 && i !== pinned) {
+      list.close();
+    }
+    select(i);
+  });
+  hit.addEventListener("pointerleave", () => select(-1));
+  hit.addEventListener("click", e => {
+    const i = nearest(e);
+    if (i >= 0 && i === pinned) {
+      list.close();
+      return;
+    }
+    open(i);
+  });
   hit.addEventListener("focus", () => select(current >= 0 ? current : initial));
   hit.addEventListener("blur", () => select(-1));
   hit.addEventListener("keydown", e => {
     const cur = current >= 0 ? current : initial;
     if (e.key === "Escape") {
+      list.close();
       select(-1);
       return;
     }
     if (e.key === "Enter") {
       e.preventDefault();
-      open(cur);
+      open(cur, { keyboard: true });
       return;
     }
     const to = { ArrowLeft: cur - 1, ArrowRight: cur + 1, Home: 0, End: last }[
@@ -1120,6 +1287,7 @@ function drawNimbusLane(
     ];
     if (to != null) {
       e.preventDefault();
+      list.close();
       select(clamp(to, 0, last));
     }
   });

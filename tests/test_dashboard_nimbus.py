@@ -318,6 +318,55 @@ class PollTest(DBTestCase):
         gone = self.events()[('nimbus-end', 'ending-experiment')]
         self.assertEqual(gone.at, datetime.datetime(2026, 10, 28, 8, 50))
 
+    def test_experimenter_keeps_the_launch_time(self):
+        self.baseline()
+        db.session.commit()
+        later = NOW + datetime.timedelta(hours=6)
+        # Experimenter knows the day only (no publishedDate)
+        events.refresh(later, fetch=lambda url, *a: [
+            recipe('new-rollout', targeting=NIGHTLY, published=None,
+                   start='2026-10-27'),
+            recipe('experimenter-only', published=None, start='2026-10-26')]
+            if 'firefox-desktop' in url else [], names=['nimbus-desktop'])
+        db.session.commit()
+        ev = self.events()
+        launched = ev[('nimbus-launch', 'new-rollout')]
+        self.assertEqual((launched.day, launched.at),
+                         (datetime.date(2026, 10, 27),
+                          datetime.datetime(2026, 10, 27, 17, 16, 4)))
+        self.assertEqual(launched.updated_at, later)
+        # nothing to keep: the day is all there is
+        only = ev[('nimbus-launch', 'experimenter-only')]
+        self.assertEqual((only.day, only.at),
+                         (datetime.date(2026, 10, 26), None))
+
+    def test_lost_launch_times_are_repaired_once(self):
+        stamp = ms('2026-10-27T17:16:14')
+        launched = recipe('new-rollout', targeting=NIGHTLY,
+                          modified='2026-10-27T17:16:14')
+        # what an Experimenter refresh left before the fix
+        models.upsert(models.Event, [dict(nimbus.launch(
+            'new-rollout', nimbus.snapshot(launched),
+            datetime.date(2026, 10, 27), live=True), updated_at=NOW)],
+            ['kind', 'ref'])
+        models.upsert(models.NimbusRecipe, [dict(
+            nimbus.snapshot(launched), slug='new-rollout',
+            collection=DESKTOP, last_modified=stamp, updated_at=NOW)],
+            ['slug'])
+        db.session.commit()
+        fetch = Fetch(monitor(**{DESKTOP: stamp}), {DESKTOP: [launched]})
+        res = nimbus.poll(NOW, fetch=fetch)
+        self.assertEqual(res['launch_times_repaired'], 1)
+        # the collection itself was up to date: one full read, the repair's
+        self.assertEqual(fetch.urls, [nimbus.MONITOR,
+                                      nimbus.changeset_url(DESKTOP, stamp)])
+        ev = self.events()[('nimbus-launch', 'new-rollout')]
+        self.assertEqual(ev.at, datetime.datetime(2026, 10, 27, 17, 16, 4))
+        self.assertEqual(models.load_feeds()[nimbus.REPAIR_FEED].items, 1)
+        nimbus._applied.clear()
+        self.assertIsNone(nimbus.poll(NOW, fetch=fetch))
+        self.assertEqual(fetch.urls[-1], nimbus.MONITOR)
+
     def test_failure_is_recorded(self):
         def fetch(url, timeout=None):
             raise RuntimeError('down')

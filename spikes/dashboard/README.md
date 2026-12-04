@@ -502,9 +502,13 @@ once and its polls cost a 304.  Rows older than `events_retention_days`
 `nimbus.py` collects launch, change and end events for Firefox desktop and
 Fenix. Channel and signature charts show them below the platform badges,
 grouped by day or week. The hourly chart groups timed events by UTC minute.
-Hover or use arrow keys, Home and End to select a tick; click or Enter opens
-its first Experimenter link. Escape hides the tooltip. The table view
-includes all items, times, details and links.
+Ticks closer than 4 pixels (events minutes apart on the hourly chart,
+adjacent days over a long range) share one pointer target, each still
+drawn, with its rule on the hourly chart, at its own time. Hover or use
+arrow keys, Home and End to select a tick; click or Enter opens its
+Experimenter link, or, for a tick holding several events, a list of all of
+them (the tooltip shows six). Escape closes the tooltip or the list. The
+table view includes all items, times, details and links.
 
 | what | source | when |
 |------|--------|------|
@@ -512,7 +516,12 @@ includes all items, times, details and links.
 | end | Experimenter or a Remote Settings deletion | `endDate` (day only) or the deletion's `last_modified`; Experimenter does not overwrite stored ends |
 | change | Remote Settings, compared with `dashboard_nimbus` | `last_modified`; tracked fields are bucket fraction, enrollment pause, targeting and branches |
 
-Experimenter is refreshed every `events_refresh_hours`. Each scheduler run
+Experimenter is refreshed every `events_refresh_hours`. It has no
+`publishedDate` for some recipes, only a `startDate`: such a refresh keeps
+the launch time Remote Settings stored (`nimbus.keep_launch_times`), and
+the first poll after that fix was deployed re-read every live recipe once
+to put back the times earlier refreshes had erased (feed
+`nimbus-launch-times`). Each scheduler run
 checks the Remote Settings monitor and fetches records newer than the
 latest stored recipe timestamp for changed collections. Known recipes
 produce no change event when their tracked fields are unchanged.

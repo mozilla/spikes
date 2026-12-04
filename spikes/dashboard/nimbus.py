@@ -18,6 +18,7 @@ import json
 import re
 
 import requests
+import sqlalchemy as sa
 
 from spikes import db
 from spikes.logger import logger
@@ -39,6 +40,8 @@ APPLICATIONS = ('firefox-desktop', 'fenix')
 SOURCE = 'nimbus'
 LABEL = 'Nimbus'
 FEED = 'nimbus-live'
+# done once: the launch times Experimenter refreshes had erased
+REPAIR_FEED = 'nimbus-launch-times'
 # Heuristic: treat modifications within an hour of publication as part of
 # the launch when a recipe is first seen.
 PUBLISH_SLACK = datetime.timedelta(hours=1)
@@ -251,6 +254,47 @@ def parse_experimenter(payload, today=None):
     return out
 
 
+def keep_launch_times(rows):
+    """Give a date-only launch row the time already stored for it.
+
+    Experimenter has no ``publishedDate`` for some recipes (only a
+    ``startDate``) while Remote Settings had one when it first saw the
+    recipe, and it never sends the launch again: overwriting the stored
+    time with a date would lose it for good (and drop the event from the
+    hourly chart).  Rows are changed in place."""
+    dated = {r['ref']: r for r in rows
+             if r['kind'] == 'nimbus-launch' and r.get('at') is None}
+    if not dated:
+        return
+    for chunk in models._chunks(dated):
+        q = sa.select(models.Event.ref, models.Event.at).where(
+            models.Event.kind == 'nimbus-launch',
+            models.Event.ref.in_(chunk), models.Event.at.is_not(None))
+        for ref, at in db.session.execute(q):
+            dated[ref].update(at=at, day=at.date())
+
+
+def launch_times(records):
+    """``ref -> publication time`` of the live records that have one."""
+    out = {}
+    for rec in records:
+        slug = rec.get('id')
+        when = _timestamp(rec.get('publishedDate'))
+        if slug and when is not None and not rec.get('deleted'):
+            out[_ref(slug)] = when
+    return out
+
+
+def repair_launch_times(times):
+    """Put the times back on date-only launches.  Returns how many."""
+    fixed = 0
+    for ref, at in times.items():
+        fixed += db.session.execute(sa.update(models.Event).where(
+            models.Event.kind == 'nimbus-launch', models.Event.ref == ref,
+            models.Event.at.is_(None)).values(at=at, day=at.date())).rowcount
+    return fixed
+
+
 # --------------------------------------------------------------------------
 # Remote Settings (changes of the live recipes, every run)
 # --------------------------------------------------------------------------
@@ -323,6 +367,7 @@ def poll(now, fetch=None):
                   if c.get('bucket') == 'main'}
         known = models.load_nimbus_recipes()
         changed, rows, states, deleted = [], [], [], []
+        full = {}  # collection -> every live record, when read in full
         for collection in COLLECTIONS:
             stamp = stamps.get(collection)
             if stamp is None or _applied.get(collection) == stamp:
@@ -335,12 +380,26 @@ def poll(now, fetch=None):
                 _applied[collection] = stamp
                 continue
             payload = fetch(changeset_url(collection, stamp, since))
+            if since is None:
+                full[collection] = payload.get('changes', [])
             e, s, d = apply_changes(collection, payload.get('changes', []),
                                     mine, now)
             rows += e
             states += s
             deleted += d
             changed.append((collection, stamp))
+        repaired = None
+        if db.session.get(models.Feed, REPAIR_FEED) is None:
+            # once: every live recipe, for the times erased before
+            # keep_launch_times existed
+            times = {}
+            for collection in COLLECTIONS:
+                stamp = stamps.get(collection)
+                if collection not in full and stamp is not None:
+                    full[collection] = fetch(changeset_url(
+                        collection, stamp)).get('changes', [])
+                times.update(launch_times(full.get(collection, [])))
+            repaired = len(times)
     except Exception as ex:  # the charts work without the lane
         db.session.rollback()
         logger.warning('Dashboard: Nimbus poll failed: %s', ex)
@@ -353,6 +412,12 @@ def poll(now, fetch=None):
     start = now.date() - datetime.timedelta(days=retention)
     rows = [dict(r, updated_at=now) for r in rows if r['day'] >= start]
     models.upsert(models.Event, rows, ['kind', 'ref'])
+    fixed = None
+    if repaired is not None:
+        fixed = repair_launch_times(times)
+        models.upsert(models.Feed, [{'name': REPAIR_FEED, 'fetched_at': now,
+                                     'ok': True, 'items': fixed,
+                                     'message': None}], ['name'])
     models.upsert(models.NimbusRecipe, states, ['slug'])
     models.delete_nimbus_recipes(deleted)
     models.upsert(models.Feed, [{'name': FEED, 'fetched_at': now, 'ok': True,
@@ -360,9 +425,12 @@ def poll(now, fetch=None):
                   ['name'])
     db.session.commit()  # Clear previous failures even when nothing changed.
     _applied.update(changed)
-    if not changed:
+    if not changed and not fixed:
         return None
-    return {'collections': len(changed), 'events': len(rows)}
+    out = {'collections': len(changed), 'events': len(rows)}
+    if fixed:
+        out['launch_times_repaired'] = fixed
+    return out
 
 
 # --------------------------------------------------------------------------
