@@ -19,7 +19,7 @@ from flask import (Blueprint, Response, jsonify, render_template, request,
 
 from spikes.logger import logger
 from . import (auth, calibration, config, events, intraday, models,
-               nimbus, scoring, seasonal, socorro, versions)
+               nimbus, pings, scoring, seasonal, socorro, versions)
 
 
 blueprint = Blueprint('dashboard', __name__, template_folder='templates',
@@ -141,7 +141,7 @@ def score_json(score, series, final=None):
 
 
 def row_json(score, series, product, channel, spark=None, yesterday=None,
-             flagged_days=0, flag=None, bugs=None):
+             flagged_days=0, flag=None, bugs=None, ping=None):
     """*channel* is the channel key; the row says channel and scope."""
     res = score_json(score, series)
     real, scope = config.split_channel(channel)
@@ -154,6 +154,7 @@ def row_json(score, series, product, channel, spark=None, yesterday=None,
         'first_seen': day_str(series.first_seen),
         'flagged_days': flagged_days,
         'yesterday': yesterday, 'spark': spark, 'flag': flag,
+        'pings': ping,
     })
     return res
 
@@ -811,6 +812,7 @@ def rows_json(product, channel, by_series, today, with_yesterday_final,
     others = sibling_episodes(product, channel, today, now, {
         by_series[sid]['series'].signature for sid in ids
         if by_series[sid]['series'].signature in bugs})
+    ping_rows = rows_pings(product, channel, by_series, ids, today)
     rows = []
     for sid in ids:
         e = by_series[sid]
@@ -828,7 +830,8 @@ def rows_json(product, channel, by_series, today, with_yesterday_final,
                              flag=flag,
                              bugs=bugs_json(bugs.get(e['series'].signature,
                                                      []), since,
-                                            restricted_ok)))
+                                            restricted_ok),
+                             ping=ping_rows.get(sid)))
     return rows
 
 
@@ -1059,6 +1062,148 @@ def hourly_block(product, channel, series_id, today, expected_today,
 
 
 # --------------------------------------------------------------------------
+# Crash pings (pings.py)
+# --------------------------------------------------------------------------
+
+PING_RECENT_DAYS = 7
+
+
+def ping_values(product, channel, signature, since, until):
+    """``day -> {crashes, sampled, clients, exact, major, below}`` over the
+    days the ingest processed in ``[since, until]``: the channel's total
+    (*signature* None) or a signature's.  A signature missing from a day
+    has ``crashes`` 0, or None with ``below`` the day's cut when smaller
+    signatures were not kept."""
+    real, _ = config.split_channel(channel)
+    days = {d: r for d, r in models.load_ping_days(product, real, since,
+                                                   until).items()
+            if r.crashes is not None}
+    if not days:
+        return {}
+    if signature is None:
+        return {d: {'crashes': r.crashes, 'sampled': r.sampled,
+                    'clients': r.clients, 'exact': bool(r.exact),
+                    'major': r.major, 'below': None}
+                for d, r in days.items()}
+    sid = pings.ping_series_ids(product, channel, [signature]).get(
+        signature)
+    own = models.load_ping_daily([sid], since, until).get(sid, {}) \
+        if sid is not None else {}
+    out = {}
+    for d, day_row in days.items():
+        r = own.get(d)
+        if r is not None:
+            out[d] = {'crashes': r.crashes, 'sampled': r.sampled,
+                      'clients': r.clients, 'exact': bool(r.exact),
+                      'major': day_row.major, 'below': None}
+        else:
+            cut = day_row.cutoff or None
+            out[d] = {'crashes': None if cut else 0.0, 'sampled': 0,
+                      'clients': 0, 'exact': not cut, 'major': day_row.major,
+                      'below': num(cut, 1)}
+    return out
+
+
+def ping_json(v):
+    return {'crashes': num(v['crashes'], 1), 'sampled': v['sampled'],
+            'clients': v['clients'], 'exact': v['exact'],
+            'major': v['major'], 'below': v['below']}
+
+
+def pings_daily(product, channel, signature, block, today):
+    """Crash pings aligned with a daily block's buckets (see API.md), or
+    None when the channel has none.  A week sums its processed days;
+    ``days`` says how many there were."""
+    if not pings.supported(product, channel):
+        return None
+    dates = [datetime.date.fromisoformat(d) for d in block['start']]
+    if not dates:
+        return None
+    weekly = block['granularity'] == 'week'
+    last = dates[-1] + datetime.timedelta(days=6 if weekly else 0)
+    values = ping_values(product, channel, signature, dates[0],
+                         min(last, today - datetime.timedelta(days=1)))
+    keys = ('crashes', 'sampled', 'clients', 'exact', 'major', 'below',
+            'days')
+    out = {k: [] for k in keys}
+    for start in dates:
+        span = [start + datetime.timedelta(days=i)
+                for i in range(7 if weekly else 1)]
+        got = [values[d] for d in span if d in values]
+        if not got:
+            for k in keys:
+                out[k].append(None)
+            continue
+        known = [v['crashes'] for v in got if v['crashes'] is not None]
+        out['crashes'].append(num(sum(known), 1) if known else None)
+        out['sampled'].append(sum(v['sampled'] for v in got))
+        # distinct clients do not add up over days
+        out['clients'].append(got[0]['clients'] if not weekly else None)
+        out['exact'].append(all(v['exact'] for v in got))
+        out['major'].append(max(v['major'] or 0 for v in got) or None)
+        below = [v['below'] for v in got if v['below'] is not None]
+        out['below'].append(max(below) if below else None)
+        out['days'].append(len(got))
+    return out
+
+
+def pings_summary(product, channel, series_id, signature, today):
+    """The crash pings of the last processed days next to the crash
+    reports of the same days in this scope (the numbers of the signature
+    panel), or None when the channel has none."""
+    if not pings.supported(product, channel):
+        return None
+    until = today - datetime.timedelta(days=1)
+    since = until - datetime.timedelta(days=pings.retention_days())
+    values = ping_values(product, channel, signature, since, until)
+    days = sorted(values, reverse=True)[:PING_RECENT_DAYS]
+    if not days:
+        return {'recent': [], 'day': None, 'major': None}
+    reports = models.load_daily([series_id], days[-1], days[0]).get(
+        series_id, {}) if series_id is not None else {}
+    recent = []
+    for d in days:
+        row = ping_json(values[d])
+        row['day'] = day_str(d)
+        crashes = reports.get(d)
+        row['reports'] = int(crashes[0]) if crashes is not None else 0
+        recent.append(row)
+    return {'day': day_str(days[0]), 'major': values[days[0]]['major'],
+            'recent': recent}
+
+
+def rows_pings(product, channel, by_series, ids, today):
+    """``series_id -> ping`` of the rows *ids* on the channel's latest
+    processed day (None when the channel has no crash pings)."""
+    if not ids or not pings.supported(product, channel):
+        return {}
+    day = pings.latest_day(product, channel, today)
+    if day is None:
+        return {}
+    names = {sid: by_series[sid]['series'].signature for sid in ids}
+    real, scope = config.split_channel(channel)
+    if scope == config.SCOPE_ALL:
+        own = {sid: sid for sid in ids}
+    else:
+        mapped = pings.ping_series_ids(product, channel,
+                                       set(names.values()))
+        own = {sid: mapped[name] for sid, name in names.items()
+               if name in mapped}
+    rows = models.load_ping_daily(set(own.values()), day.day, day.day)
+    cut = day.cutoff or None
+    out = {}
+    for sid in ids:
+        r = rows.get(own.get(sid), {}).get(day.day)
+        v = {'crashes': r.crashes, 'sampled': r.sampled,
+             'clients': r.clients, 'exact': bool(r.exact),
+             'major': day.major, 'below': None} if r is not None else \
+            {'crashes': None if cut else 0.0, 'sampled': 0, 'clients': 0,
+             'exact': not cut, 'major': day.major, 'below': num(cut, 1)}
+        out[sid] = dict(ping_json(v), day=day_str(day.day))
+    return out
+
+
+# --------------------------------------------------------------------------
 # Routes
 # --------------------------------------------------------------------------
 
@@ -1180,6 +1325,7 @@ def summary_payload(scope, today, now, run, restricted_ok):
     alerts.sort(key=sort_key)
     return {'as_of': as_of, 'channels': channels,
             'alerts': alerts[:MAX_ALERTS],
+            'pings_available': pings.available(today),
             'releases': releases(today - datetime.timedelta(days=730))}
 
 
@@ -1256,6 +1402,7 @@ def summary():
         'scope': scope, 'scopes': config.scopes(),
         'channels': channels, 'alerts': payload['alerts'],
         'releases': payload['releases'],
+        'pings_available': payload.get('pings_available', False),
     }, run, scope, now=now)
 
 
@@ -1311,8 +1458,10 @@ def channel_payload(product, channel, today, now, days, granularity):
                              history_days=config.fit_history_days(),
                              horizon=horizon, rules=rules)
     marks = releases(today - datetime.timedelta(days=days), channel, product)
+    daily['pings'] = pings_daily(product, channel, None, daily, today)
     s.update({
         'daily': daily,
+        'pings': pings_summary(product, channel, total_id, None, today),
         'model': model_block(fit, today),
         'hourly': hourly_block(product, channel, total_id, today,
                                fit.forecast(today),
@@ -1397,8 +1546,11 @@ def signature_view():
     e_yday = float(fit.expected[-1]) if fit.ndays and \
         np.isfinite(fit.expected[-1]) else fit.forecast(today)
     marks = releases(today - datetime.timedelta(days=days), channel, product)
+    daily['pings'] = pings_daily(product, channel, signature, daily, today)
     return versioned({
         'row': rows[0] if rows else None,
+        'pings': pings_summary(product, channel, series.id, signature,
+                               today),
         'daily': daily, 'model': model_block(fit, today),
         'hourly': hourly_block(product, channel, series.id, today,
                                fit.forecast(today), e_yday,

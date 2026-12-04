@@ -50,6 +50,14 @@
     "events_retry_hours": 1,
     "events_retention_days": 800,
 
+    "crash_pings": {"products": ["Firefox"],
+                    "channels": ["nightly", "beta", "release"],
+                    "url": "https://sql.telemetry.mozilla.org",
+                    "data_source_id": 63,
+                    "chunk_days": 7, "top_signatures": 1000,
+                    "timeout_seconds": 45, "retry_minutes": 60,
+                    "give_up_days": 4, "failure_retry_minutes": 15},
+
     "prune_after_days": 120,
     "prune_min_crashes": 3,
     "long_after_days": 365,

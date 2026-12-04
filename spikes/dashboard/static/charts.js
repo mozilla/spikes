@@ -1203,6 +1203,42 @@ function drawClips(root, box, clips) {
   }
 }
 
+/** Version rules; labels skip when they would overlap the previous one. */
+function drawRules(root, box, releases, xs, x, weekly) {
+  const n = xs.length;
+  const pad = weekly ? 6 * DAY_MS : 0;
+  let lastLabelRight = -Infinity;
+  for (const r of releases || []) {
+    const ms = parseDay(r.date);
+    if (ms < xs[0] - pad || ms > xs[n - 1] + pad) {
+      continue;
+    }
+    const rx = x(clamp(ms, xs[0], xs[n - 1]));
+    root.append(
+      svg("line", {
+        class: r.upcoming ? "rule upcoming" : "rule",
+        x1: rx,
+        x2: rx,
+        y1: box.top,
+        y2: box.bottom,
+      })
+    );
+    const w = r.version.length * 6 + 6;
+    if (rx - w / 2 > lastLabelRight) {
+      root.append(
+        svg("text", {
+          class: "lbl",
+          x: rx,
+          y: box.top - 8,
+          "text-anchor": "middle",
+          text: r.version,
+        })
+      );
+      lastLabelRight = rx + w / 2;
+    }
+  }
+}
+
 export function lineChart(container, spec) {
   const state = { spec, log: false, zoom: null }; // zoom: [first, last] indices, or null
   const f = frame(container, {
@@ -1410,38 +1446,7 @@ export function lineChart(container, spec) {
       drawExpected(0, n - 1, firstFuture === 0 ? " future" : "");
     }
 
-    // version rules; labels skip when they would overlap the previous one
-    const pad = weekly ? 6 * DAY_MS : 0;
-    let lastLabelRight = -Infinity;
-    for (const r of s.releases || []) {
-      const ms = parseDay(r.date);
-      if (ms < xs[0] - pad || ms > xs[n - 1] + pad) {
-        continue;
-      }
-      const rx = x(clamp(ms, xs[0], xs[n - 1]));
-      root.append(
-        svg("line", {
-          class: r.upcoming ? "rule upcoming" : "rule",
-          x1: rx,
-          x2: rx,
-          y1: box.top,
-          y2: box.bottom,
-        })
-      );
-      const w = r.version.length * 6 + 6;
-      if (rx - w / 2 > lastLabelRight) {
-        root.append(
-          svg("text", {
-            class: "lbl",
-            x: rx,
-            y: box.top - 8,
-            "text-anchor": "middle",
-            text: r.version,
-          })
-        );
-        lastLabelRight = rx + w / 2;
-      }
-    }
+    drawRules(root, box, s.releases, xs, x, weekly);
 
     drawEventBadges(root, f, box, badgeClusters);
     drawNimbusLane(
@@ -1698,6 +1703,253 @@ export function lineChart(container, spec) {
     destroy: f.destroy,
   };
 }
+
+// ------------------------------------------------------------- crash pings
+/** "≈1.2k" for an estimate, "1,234" for an exact count, "< 40" below the
+ * day's cut, "—" without data. */
+export function fmtPings(crashes, { exact = false, below = null } = {}) {
+  if (crashes == null) {
+    return below != null ? `< ${fmtInt(below)}` : "—";
+  }
+  return exact ? fmtInt(crashes) : `≈${fmtCompact(crashes)}`;
+}
+
+/**
+ * Crash pings per day or week, on their own axis: they count every crash
+ * of one major version, reports only the submitted ones, so the two are
+ * not drawn on one scale.  spec: { dates, granularity, crashes, sampled,
+ * clients, exact, major, below, days, reports, reportsLabel, releases,
+ * height, ariaLabel, emptyMessage }.
+ */
+export function pingsChart(container, spec) {
+  const state = { spec, log: false };
+  const f = frame(container, {
+    legend: [
+      { label: "Crash pings", color: "var(--ink)" },
+      { label: "Version", color: "var(--axis)", kind: "rule" },
+    ],
+    buttons: [
+      {
+        key: "log",
+        label: "Log scale",
+        onToggle: on => {
+          state.log = on;
+          render();
+        },
+      },
+      { key: "table", label: "Table", onToggle: on => f.showTable(on) },
+    ],
+  });
+
+  function render() {
+    const focused = chartFocus(f);
+    const s = state.spec;
+    const width = f.container.clientWidth;
+    if (width < 40) {
+      return;
+    }
+    const n = s.dates?.length || 0;
+    const values = (s.crashes || []).filter(v => v != null);
+    if (!n || !values.length) {
+      f.show(s.emptyMessage || "No crash pings for this range");
+      f.setTable("Crash pings, table view", [], () => []);
+      return;
+    }
+    const height = s.height || 260;
+    const weekly = s.granularity === "week";
+    const xs = s.dates.map(parseDay);
+    let yMin = 0;
+    let yMax;
+    if (state.log) {
+      const pos = values.filter(v => v > 0);
+      yMin = 10 ** Math.floor(Math.log10(Math.max(0.5, Math.min(...pos, 1))));
+      yMax = Math.max(...pos, yMin * 10) * 1.3;
+    } else {
+      yMax = 1.1 * Math.max(1, ...values);
+    }
+    const yTicks = state.log
+      ? logTicks(yMin, yMax)
+      : linearTicks(0, yMax, Math.max(3, Math.floor((height - 46) / 44)));
+    const left = axisWidth(yTicks);
+    const right = width - 16;
+    const x = makeX(xs[0], xs[n - 1], left + 6, right - 6);
+    const pxs = xs.map(x);
+    const box = { left, right, top: 22, bottom: height - 24 };
+    const y = makeY(yMin, yMax, box.top, box.bottom, state.log);
+    const yc = v => Math.max(box.top, y(Math.max(v, yMin)));
+    const root = svg("svg", {
+      width,
+      height,
+      role: "group",
+      "aria-label": s.ariaLabel || "Crash pings",
+    });
+    yAxis(root, yTicks, y, box.left, box.right, fmtInt);
+    root.append(
+      svg("line", {
+        class: "baseline",
+        x1: box.left,
+        x2: box.right,
+        y1: box.bottom,
+        y2: box.bottom,
+      })
+    );
+    for (const t of dateTicks(xs, box.right - box.left)) {
+      const tx = x(t.ms);
+      if (tx >= box.left && tx <= box.right) {
+        root.append(
+          svg("text", {
+            x: tx,
+            y: box.bottom + 16,
+            "text-anchor": "middle",
+            text: t.label,
+          })
+        );
+      }
+    }
+    drawRules(root, box, s.releases, xs, x, weekly);
+    const point = (v, i) => (v == null ? null : { x: pxs[i], y: yc(v) });
+    root.append(
+      svg("path", {
+        class: "series-observed",
+        d: pathFrom(s.crashes.map(point)),
+      })
+    );
+    // a lone point has no segment to show it; a week the ingest did not
+    // cover in full is hollow
+    for (let i = 0; i < n; i++) {
+      const v = at(s.crashes, i);
+      if (v == null) {
+        continue;
+      }
+      const lone = at(s.crashes, i - 1) == null && at(s.crashes, i + 1) == null;
+      const short = weekly && (at(s.days, i) || 7) < 7;
+      if (lone || short) {
+        root.append(
+          svg("circle", {
+            class: short ? "hollow" : null,
+            cx: pxs[i],
+            cy: yc(v),
+            r: 4,
+            fill: short ? null : "var(--ink)",
+            stroke: "var(--ink)",
+          })
+        );
+      }
+    }
+
+    function bucketTitle(i) {
+      return weekly ? `Week of ${fmtDate(xs[i], true)}` : fmtDateLong(xs[i]);
+    }
+    function tipRows(i) {
+      const v = at(s.crashes, i);
+      if (v == null && at(s.below, i) == null) {
+        return [{ value: "—", label: "no crash pings processed" }];
+      }
+      const exact = !!at(s.exact, i);
+      const rows = [
+        {
+          value: fmtPings(v, { exact, below: at(s.below, i) }),
+          label: exact ? "crash pings" : "crash pings (estimated)",
+          color: "var(--ink)",
+        },
+      ];
+      if (at(s.sampled, i) != null) {
+        rows.push({
+          value: fmtInt(s.sampled[i]),
+          label: exact ? "pings processed" : "pings sampled",
+        });
+      }
+      if (at(s.clients, i) != null) {
+        rows.push({ value: fmtInt(s.clients[i]), label: "clients" });
+      }
+      if (at(s.reports, i) != null) {
+        rows.push({
+          value: fmtInt(s.reports[i]),
+          label: s.reportsLabel || "crash reports",
+        });
+      }
+      if (at(s.major, i) != null) {
+        rows.push({ value: String(s.major[i]), label: "version sampled" });
+      }
+      if (weekly && (at(s.days, i) || 7) < 7) {
+        rows.push({ value: `${s.days[i]} of 7`, label: "days processed" });
+      }
+      return rows;
+    }
+    const focus = svg("circle", {
+      r: 5,
+      fill: "none",
+      stroke: "var(--ink)",
+      "stroke-width": 1.5,
+      visibility: "hidden",
+    });
+    root.append(focus);
+    hoverLayer(root, box, pxs, {
+      onIndex: i => {
+        if (i == null) {
+          hideTip(f);
+          focus.setAttribute("visibility", "hidden");
+          return;
+        }
+        const v = at(s.crashes, i);
+        focus.setAttribute("visibility", v == null ? "hidden" : "visible");
+        if (v != null) {
+          focus.setAttribute("cx", pxs[i]);
+          focus.setAttribute("cy", yc(v));
+        }
+        showTip(
+          f,
+          pxs[i],
+          v == null ? (box.top + box.bottom) / 2 : yc(v),
+          bucketTitle(i),
+          tipRows(i)
+        );
+      },
+      describe: i =>
+        `${bucketTitle(i)}: ${tipRows(i)
+          .map(r => `${r.label} ${r.value}`)
+          .join(", ")}`,
+    });
+    f.show(root);
+    restoreFocus(root, focused);
+    f.setTable(
+      "Crash pings, table view",
+      [
+        weekly ? "Week" : "Day",
+        "Crash pings",
+        "Sampled",
+        "Clients",
+        s.reportsLabel ? capitalize(s.reportsLabel) : "Crash reports",
+        "Version",
+      ],
+      () =>
+        xs.map((_, i) => [
+          bucketTitle(i) +
+            (weekly && (at(s.days, i) || 7) < 7 ? ` (${s.days[i]} days)` : ""),
+          fmtPings(at(s.crashes, i), {
+            exact: !!at(s.exact, i),
+            below: at(s.below, i),
+          }),
+          fmtInt(at(s.sampled, i)),
+          fmtInt(at(s.clients, i)),
+          fmtInt(at(s.reports, i)),
+          at(s.major, i) != null ? String(s.major[i]) : "—",
+        ])
+    );
+  }
+
+  f.observe(render);
+  render();
+  return {
+    update(next) {
+      state.spec = { ...state.spec, ...next };
+      render();
+    },
+    destroy: f.destroy,
+  };
+}
+
+const capitalize = t => t.charAt(0).toUpperCase() + t.slice(1);
 
 // -------------------------------------------------------- time zone preference
 // Hour buckets are Socorro's UTC hours; intraday charts can label them in the

@@ -105,8 +105,22 @@ A `Score` plus:
     "observed": 430, "expected": 98.0,
     "z": 12.0, "excess": 332,
     "peak": null                                  // {"severity", "z", "excess", "at"} when the
-  }                                               // day stepped down from a higher severity
-}
+  },                                              // day stepped down from a higher severity
+  "pings": Ping                                   // crash pings on the channel's latest processed
+}                                                 // day, null on channels without crash pings
+```
+
+`Ping` is one day (or week) of a signature's or a channel's crash pings
+(`pings.py`), for the major version the ingest sampled that day:
+
+```jsonc
+{"day": "2026-09-01",                 // rows and `pings.recent` only
+ "crashes": 1234.5,                   // estimated crash pings; null when the signature was not among
+ "below": null,                       // the day's largest ones: fewer than `below` then
+ "sampled": 412,                      // pings processed (all of them when `exact`)
+ "clients": 310,                      // distinct clients among them
+ "exact": false,                      // true: every ping was processed (nightly, beta), not estimated
+ "major": 150}                        // the version the ingest sampled
 ```
 
 Lists, counts and sort orders use `flag` (a row whose `flag.day` is not
@@ -148,7 +162,12 @@ bug (red), the others in a tooltip.
                                       // (else two weeks): observed null, expected and bands
                                       // from the model with a damped trend, redone every fit
   "projected": [null, 22100.0, null], // for partial buckets only
-  "severity": ["ok", "spike", "ok"]   // per bucket, from z (no ratio gate for history)
+  "severity": ["ok", "spike", "ok"],  // per bucket, from z (no ratio gate for history)
+  "pings": {                          // crash pings per bucket (Ping fields as arrays), null on
+    "crashes": [], "below": [], "sampled": [], "clients": [],   // channels without them; null
+    "exact": [], "major": [],         // where the ingest has not processed the day (today, future);
+    "days": []                        // a week sums its processed days (`days` of 7), clients null
+  }
 },
 "hourly": {
   "hours": [0, 1, "...", 23],
@@ -231,7 +250,8 @@ scopes the server collects; the page hides its switch when there is one.
   ],
   "alerts": [Row],                    // union of flagged rows across channels (a severity,
                                       // new or trend), <= 50, sorted by severity rank then excess
-  "releases": [{"date": "2026-08-19", "version": "146.0"}]   // Firefox major releases (sparklines)
+  "releases": [{"date": "2026-08-19", "version": "146.0"}],  // Firefox major releases (sparklines)
+  "pings_available": true             // crash pings are stored (the page shows its toggle)
 }
 ```
 
@@ -253,8 +273,17 @@ scopes the server collects; the page hides its switch when there is one.
                                       // the forecast (nightly: the merge day, "157 merge"); from
                                       // whattrainisitnow, Thunderbird follows Firefox's dates
   "nimbus": [Nimbus],                 // channel events since today - days
+  "pings": Pings,                     // null on channels without crash pings
   "data_health": {...}
 }
+```
+
+`Pings` puts the last processed days of crash pings next to the crash
+reports of the same days (this scope's series):
+
+```jsonc
+{"day": "2026-09-01", "major": 150,   // the latest processed day (null: none yet)
+ "recent": [Ping + {"reports": 85}]}  // up to 7 days, newest first
 ```
 
 `days` in 7..730 (default 90); `granularity` `day` (default) or `week`.
@@ -300,7 +329,8 @@ feeds); the `ETag` only changes when a refresh wrote something.
 
 ```jsonc
 {"row": Row, "daily": {...}, "hourly": {...}, "model": {...}, "releases": [...],
- "nimbus": [Nimbus]}                 // the channel's, as in the channel view
+ "nimbus": [Nimbus],                 // the channel's, as in the channel view
+ "pings": Pings}                     // the signature's crash pings and reports
 ```
 
 404 when the signature is unknown for that channel.

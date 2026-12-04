@@ -47,6 +47,7 @@ and the afternoon peak are not spikes.
 | `update.py` | one scheduler run; `python -m spikes.dashboard.update` |
 | `events.py` | platform events (Windows updates, drivers, OS releases) fetched by the scheduler, badges on the charts |
 | `nimbus.py` | Nimbus events from Experimenter and Remote Settings |
+| `pings.py` | crash pings of Firefox desktop, read through STMO |
 | `api.py` | Flask blueprint (`/dashboard.html`, `/dashboard/api/*`) |
 | `auth.py` | sign-in with a Mozilla Google account (`/dashboard/login`, `/dashboard/logout`, `/dashboard/api/me`) and the `login_required` guard for routes that change something |
 | `API.md` | JSON contract used by the page |
@@ -247,6 +248,8 @@ day's `cutoff`, and a missing (series, day) value is treated as censored
 | `dashboard_cycles` | (product, channel, start) | version cycles of the `current` scope (channel `beta`: label `155`, `140.15`) and of the `strict` scope (channel `beta@strict`: label `156.0b3`, `140.15.1esr`): end, SuperSearch filter; replaced when the calendars change |
 | `dashboard_events` | (kind, ref) | platform and Nimbus events: day, optional time, title, detail, links; Nimbus events have a product and channels (NULL for all) |
 | `dashboard_nimbus` | slug | last Remote Settings recipe state, used to detect changes |
+| `dashboard_ping_days` | (product, channel, day) | crash pings of a channel's day (estimate, sampled pings, clients, the major sampled, the smallest signature kept) and the fetch bookkeeping; real channel, no scope |
+| `dashboard_ping_daily` | (series, day) → crash pings | a signature's, under its `all`-scope series; kept `history_days` (180) |
 
 `models.create_all()` (called by every run and by the web process before
 its first request) creates missing tables and adds columns that were added
@@ -528,6 +531,55 @@ scopes share the same events, served as `nimbus` in channel and signature
 payloads. `/dashboard/api/events` excludes Nimbus event rows from its
 events list and ETag.
 
+## Crash pings
+
+Firefox sends a crash ping for every crash, whether or not the user
+submits the crash report Socorro counts, so pings show how many crashes
+there really are and whether a spike in reports is one in crashes.
+Mozilla's ingest ([crash-ping-ingest](https://github.com/mozilla/crash-ping-ingest))
+symbolicates them every day and gives each one a Socorro signature, for
+one major version per channel (release N, beta N+1, nightly N+2), per OS,
+process type and utility actor: every ping on nightly and beta, a sample
+of 5000 per stratum on release.  `pings.py` reads the result through STMO
+(`sql.telemetry.mozilla.org`, BigQuery) with crash-clouseau's estimator:
+each sampled ping weighs its stratum's population over its sample size,
+divided by the number of stratified utility actors it carries (it was
+sampled once per actor).  One query gives, per channel and day, the total
+over every stratum and the `top_signatures` (1000) largest signatures,
+stored for the signatures the dashboard has a series for; a signature
+missing on a day had fewer pings than the smallest one kept (`cutoff`).
+Firefox desktop only (Windows, macOS, Linux), nightly, beta and release:
+the ingest has no ESR, and Fenix and Thunderbird are not read.
+
+The scheduler sends at most one query per run, after the Socorro work:
+the newest `chunk_days` (7) still to read first, then back through
+`history_days`, so a first backfill is ~26 queries.  A run waits
+`timeout_seconds` (45) for the result; a longer query keeps running on
+STMO, which hands the same query text its cached result at the next run.
+The ingest processes a day after it ends (yesterday's is usually there in
+the morning UTC); a day it has not processed yet is asked for again every
+`retry_minutes` (60) and given up on after `give_up_days` (4).  A failed
+query waits `failure_retry_minutes` (15).  The web process never queries
+STMO.  Needs `REDASH_API_KEY` (an STMO user API key; `REDASH_URL` and
+`CRASH_PINGS_ENABLED=0` as in crash-clouseau); without it nothing is read
+and the page shows what is stored.  `python -m spikes.dashboard.pings
+--sql` prints the query of yesterday, without `--sql` it runs it and
+prints a summary.
+
+The pings cover the major version the ingest sampled, whatever the scope
+of the view: in the current scope that is the version shown (the
+comparison with the reports is like for like), in the all scope the
+reports also count the older versions, in the strict scope the pings
+count the whole major.  The page has a **Crash pings** toggle in the
+header (remembered in the browser): on, the channel gets a crash pings
+chart under the daily one (its own axis: pings outnumber reports several
+times, and one axis for both would flatten the reports' band), the tables
+a *Pings* column (the latest processed day), and every expanded signature
+its own pings chart.  Whatever the toggle, an expanded signature lists its
+last seven processed days: crash pings (≈ when estimated from the
+sample), pings processed, clients, crash reports in this scope and the
+version sampled.
+
 ## Web
 
 **Response times.**  The summary (what makes the page appear) is computed
@@ -639,6 +691,7 @@ and the address still has to be in `login_domains`.
 export DATABASE_URL=postgresql://...      # or sqlite:////tmp/dashboard.db
 export LIBMOZDATA_CFG_SOCORRO_TOKEN=...   # optional, higher rate limit
 export SECRET_KEY=... GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=...  # optional, sign-in
+export REDASH_API_KEY=...                 # optional, crash pings (STMO)
 uv run python -m spikes.dashboard.update --loop   # backfill, resumable
 uv run gunicorn spikes:app                        # then open /dashboard.html
 ```

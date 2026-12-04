@@ -334,11 +334,57 @@ class Cache(db.Model):
     updated_at = db.Column(db.DateTime, nullable=False)
 
 
+class PingDay(db.Model):
+    """One row per (product, real channel, day) of crash pings (pings.py):
+    the day's totals over every stratum of the ingest, and the fetch
+    bookkeeping.  ``crashes`` is None while the ingest has nothing for the
+    day (not processed yet, or never: ``complete`` then says it was given
+    up on)."""
+    __tablename__ = 'dashboard_ping_days'
+
+    product = db.Column(db.String(32), primary_key=True)
+    channel = db.Column(db.String(32), primary_key=True)
+    day = db.Column(db.Date, primary_key=True)
+    # the major version the ingest sampled that day (one per channel)
+    major = db.Column(db.Integer)
+    # estimated crash pings (the sample weighted by its strata), sampled
+    # pings and their distinct clients
+    crashes = db.Column(db.Float)
+    sampled = db.Column(db.Integer)
+    clients = db.Column(db.Integer)
+    # every sampled ping stood for itself (nothing extrapolated)
+    exact = db.Column(db.Boolean, nullable=False, default=False)
+    # estimate of the smallest signature kept (the top ones are stored):
+    # a signature without a row that day had fewer; 0 when none was cut
+    cutoff = db.Column(db.Float)
+    complete = db.Column(db.Boolean, nullable=False, default=False)
+    checked_at = db.Column(db.DateTime, nullable=False)
+
+
+class PingDaily(db.Model):
+    """One row per (series, day): a signature's crash pings.  The series
+    is the signature's ``all``-scope one (the channel key without a scope);
+    the pings cover the major of the day's :class:`PingDay`."""
+    __tablename__ = 'dashboard_ping_daily'
+
+    series_id = db.Column(db.Integer,
+                          db.ForeignKey('dashboard_series.id',
+                                        ondelete='CASCADE'),
+                          primary_key=True)
+    day = db.Column(db.Date, primary_key=True)
+    crashes = db.Column(db.Float, nullable=False, default=0.0)
+    sampled = db.Column(db.Integer, nullable=False, default=0)
+    clients = db.Column(db.Integer, nullable=False, default=0)
+    exact = db.Column(db.Boolean, nullable=False, default=False)
+
+    __table_args__ = (sa.Index('ix_dashboard_ping_daily_day', 'day'),)
+
+
 TABLES = [Series.__table__, Daily.__table__, Hourly.__table__,
           Day.__table__, Model.__table__, Score.__table__, Run.__table__,
           Event.__table__, NimbusRecipe.__table__, Feed.__table__,
           Cycle.__table__, Bug.__table__, BugCheck.__table__,
-          Cache.__table__]
+          Cache.__table__, PingDay.__table__, PingDaily.__table__]
 
 
 def create_all():
@@ -710,6 +756,8 @@ def prune(today, prune_after_days, prune_min_crashes, long_after_days,
     ids = list(db.session.execute(empty).scalars())
     for chunk in _chunks(ids):
         db.session.execute(sa.delete(Model).where(Model.series_id.in_(chunk)))
+        db.session.execute(sa.delete(PingDaily).where(
+            PingDaily.series_id.in_(chunk)))
         db.session.execute(sa.delete(Series).where(Series.id.in_(chunk)))
     # bugs of signatures no series has any more
     for table in (Bug, BugCheck):
@@ -859,3 +907,36 @@ def replace_cycles(product, channel, rows, now):
                              label=r['label'], params=r['params'],
                              updated_at=now))
     return True
+
+
+# --------------------------------------------------------------------------
+# Crash pings
+# --------------------------------------------------------------------------
+
+def load_ping_days(product, channel, since, until=None):
+    """``day -> PingDay`` of a (product, real channel)."""
+    q = sa.select(PingDay).where(PingDay.product == product,
+                                 PingDay.channel == channel,
+                                 PingDay.day >= since)
+    if until is not None:
+        q = q.where(PingDay.day <= until)
+    return {r.day: r for r in db.session.execute(q).scalars()}
+
+
+def load_ping_daily(series_ids, since, until=None):
+    """``series_id -> {day: PingDaily}`` in ``[since, until]``."""
+    res = {}
+    for chunk in _chunks(series_ids):
+        q = sa.select(PingDaily).where(PingDaily.series_id.in_(chunk),
+                                       PingDaily.day >= since)
+        if until is not None:
+            q = q.where(PingDaily.day <= until)
+        for r in db.session.execute(q).scalars():
+            res.setdefault(r.series_id, {})[r.day] = r
+    return res
+
+
+def prune_pings(before):
+    """Drop the signatures' ping rows older than *before* (the channel
+    totals in ``dashboard_ping_days`` are kept)."""
+    db.session.execute(sa.delete(PingDaily).where(PingDaily.day < before))
